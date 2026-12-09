@@ -10,6 +10,10 @@ function Add-Pointer($g, [double]$x, [double]$y, [double]$s, $color) {
     for ($i = 0; $i -lt $pts.Length; $i++) {
         $pts[$i] = New-Object System.Drawing.PointF ([single]($x + $shape[$i*2] * $s)), ([single]($y + $shape[$i*2+1] * $s))
     }
+    # Dark indigo outline, drawn first and twice as thick so the fill covers its inner half
+    $o = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(255, 0x1E, 0x21, 0x60)), ([single](3.8 * $s))
+    $o.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
+    $g.DrawPolygon($o, $pts); $o.Dispose()
     $b = New-Object System.Drawing.SolidBrush $color
     $g.FillPolygon($b, $pts); $b.Dispose()
 }

@@ -313,6 +313,12 @@ namespace AutoClicker
         {
             PointF[] pts = new PointF[PointerShape.Length / 2];
             for (int i = 0; i < pts.Length; i++) pts[i] = new PointF(x + PointerShape[i * 2] * s, y + PointerShape[i * 2 + 1] * s);
+            // Dark indigo outline: drawn first and twice as thick, so the fill covers its inner half.
+            using (Pen o = new Pen(Color.FromArgb(255, 0x1E, 0x21, 0x60), 3.8f * s))
+            {
+                o.LineJoin = LineJoin.Round;
+                g.DrawPolygon(o, pts);
+            }
             using (SolidBrush b = new SolidBrush(c)) g.FillPolygon(b, pts);
         }
 
