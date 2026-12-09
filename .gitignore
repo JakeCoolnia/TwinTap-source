@@ -1,0 +1,10 @@
+# Build output (attach these to the GitHub release instead)
+*.exe
+*.exe.sha256
+*.exe.new
+*.exe.old
+app.ico
+# Staging for the downloads repo (JakeCoolnia/TwinTap)
+publish/
+# Name/icon brainstorm page (published as a Claude artifact)
+branding/

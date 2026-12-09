@@ -1,0 +1,1136 @@
+// TwinTap - dark, rounded, Discord-style UI. WinForms on .NET Framework 4 (C# 5 compatible)
+// Build: run build.ps1
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Net;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+
+[assembly: AssemblyTitle(AutoClicker.AppInfo.Name)]
+[assembly: AssemblyProduct(AutoClicker.AppInfo.Name)]
+[assembly: AssemblyCompany(AutoClicker.AppInfo.Publisher)]
+[assembly: AssemblyCopyright("© 2026 " + AutoClicker.AppInfo.Publisher)]
+[assembly: AssemblyDescription("Auto clicker with adjustable speed, button and position")]
+[assembly: AssemblyVersion(AutoClicker.AppInfo.Version + ".0")]
+[assembly: AssemblyFileVersion(AutoClicker.AppInfo.Version + ".0")]
+
+namespace AutoClicker
+{
+    // ===================================================================== app settings (edit before publishing)
+    static class AppInfo
+    {
+        public const string Name = "TwinTap";   // window title + exe metadata
+#if UPDATE_TEST
+        public const string Version = "0.9.0";       // test builds pretend to be old so they find an "update"
+#else
+        public const string Version = "1.0.0";       // bump this for every release; tag the GitHub release "v1.0.0" etc.
+#endif
+        public const string Publisher = "JC Labs";
+        // GitHub repo that hosts releases, as "owner/repo". Leave empty to turn update checks off.
+        public const string UpdateRepo = "JakeCoolnia/TwinTap";
+    }
+
+    static class Program
+    {
+        [STAThread]
+        static void Main(string[] args)
+        {
+            // After a self-update the new exe is started with --wait-pid so the old one can fully close first.
+            for (int i = 0; i < args.Length - 1; i++)
+            {
+                int pid;
+                if (args[i] == "--wait-pid" && int.TryParse(args[i + 1], out pid))
+                {
+                    try { Process.GetProcessById(pid).WaitForExit(10000); } catch { }
+                }
+            }
+            Updater.CleanupOldFiles();
+
+            try { Native.SetProcessDPIAware(); } catch { }
+            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) Theme.Scale = g.DpiX / 96f;
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new MainForm());
+        }
+    }
+
+    // ===================================================================== updater
+    // Checks the latest GitHub release of AppInfo.UpdateRepo. If its tag (e.g. "v1.2.0") is newer than
+    // AppInfo.Version, downloads the release's .exe asset next to the running exe, verifies it (and its
+    // optional "<name>.sha256" asset), swaps it in and restarts. No files are kept outside the exe's folder.
+    class UpdateInfo
+    {
+        public Version Version;
+        public string Tag, ExeUrl, ShaUrl;
+    }
+
+    static class Updater
+    {
+#if UPDATE_TEST
+        public static bool Enabled { get { return true; } }
+        static string ReleaseApi { get { return Environment.GetEnvironmentVariable("AC_TEST_API"); } }
+#else
+        public static bool Enabled { get { return !string.IsNullOrEmpty(AppInfo.UpdateRepo); } }
+        static string ReleaseApi { get { return "https://api.github.com/repos/" + AppInfo.UpdateRepo + "/releases/latest"; } }
+#endif
+        public static Version Current { get { return ParseVersion(AppInfo.Version); } }
+
+        static string ExePath { get { return Application.ExecutablePath; } }
+        static string NewPath { get { return ExePath + ".new"; } }
+        static string OldPath { get { return ExePath + ".old"; } }
+
+        static WebClient Client()
+        {
+            ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; // TLS 1.2
+            WebClient wc = new WebClient();
+            wc.Headers[HttpRequestHeader.UserAgent] = "TwinTap-Updater";
+            return wc;
+        }
+
+        public static Version ParseVersion(string s)
+        {
+            if (s == null) return null;
+            s = s.Trim().TrimStart('v', 'V');
+            int dash = s.IndexOfAny(new[] { '-', '+' });
+            if (dash >= 0) s = s.Substring(0, dash);
+            Version v;
+            if (!Version.TryParse(s, out v)) return null;
+            // Normalise so 1.2 == 1.2.0
+            return new Version(v.Major, v.Minor, Math.Max(0, v.Build));
+        }
+
+        // Returns info about a newer release, or null if up to date. Throws on network/parse errors.
+        public static UpdateInfo Check()
+        {
+            if (!Enabled) return null;
+            string json;
+            using (WebClient wc = Client())
+            {
+                wc.Headers[HttpRequestHeader.Accept] = "application/vnd.github+json";
+                json = wc.DownloadString(ReleaseApi);
+            }
+            Dictionary<string, object> rel = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
+            string tag = rel.ContainsKey("tag_name") ? rel["tag_name"] as string : null;
+            Version v = ParseVersion(tag);
+            if (v == null || v <= Current) return null;
+
+            UpdateInfo info = new UpdateInfo { Version = v, Tag = tag };
+            IEnumerable assets = rel.ContainsKey("assets") ? rel["assets"] as IEnumerable : null;
+            if (assets != null)
+            {
+                foreach (object o in assets)
+                {
+                    Dictionary<string, object> a = o as Dictionary<string, object>;
+                    if (a == null) continue;
+                    string name = (a["name"] as string) ?? "";
+                    string url = a["browser_download_url"] as string;
+                    if (info.ExeUrl == null && name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) info.ExeUrl = url;
+                    else if (name.EndsWith(".exe.sha256", StringComparison.OrdinalIgnoreCase)) info.ShaUrl = url;
+                }
+            }
+            return info.ExeUrl == null ? null : info;
+        }
+
+        // Downloads on a background thread. progress(0-100) and done(error or null) are raised on the UI thread.
+        public static void Download(UpdateInfo info, Control ui, Action<int> progress, Action<string> done)
+        {
+            Thread t = new Thread(delegate ()
+            {
+                string error = null;
+                try
+                {
+                    if (File.Exists(NewPath)) File.Delete(NewPath);
+                    using (WebClient wc = Client())
+                    {
+                        string expected = null;
+                        if (info.ShaUrl != null)
+                        {
+                            string sha = wc.DownloadString(info.ShaUrl).Trim();
+                            expected = sha.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[0].ToLowerInvariant();
+                            wc.Headers[HttpRequestHeader.UserAgent] = "TwinTap-Updater";
+                        }
+                        int last = -1;
+                        wc.DownloadProgressChanged += (s, e) =>
+                        {
+                            if (e.ProgressPercentage != last) { last = e.ProgressPercentage; int p = last; try { ui.BeginInvoke(progress, p); } catch { } }
+                        };
+                        // DownloadFileAsync + wait gives progress events; DownloadFile alone doesn't.
+                        ManualResetEvent fin = new ManualResetEvent(false);
+                        Exception dlErr = null;
+                        wc.DownloadFileCompleted += (s, e) => { dlErr = e.Error; fin.Set(); };
+                        wc.DownloadFileAsync(new Uri(info.ExeUrl), NewPath);
+                        fin.WaitOne();
+                        if (dlErr != null) throw dlErr;
+
+                        byte[] head = new byte[2];
+                        using (FileStream fs = File.OpenRead(NewPath)) fs.Read(head, 0, 2);
+                        if (head[0] != 'M' || head[1] != 'Z') throw new Exception("The downloaded file isn't a valid program.");
+                        if (expected != null)
+                        {
+                            string actual;
+                            using (SHA256 h = SHA256.Create()) using (FileStream fs = File.OpenRead(NewPath))
+                                actual = BitConverter.ToString(h.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
+                            if (actual != expected) throw new Exception("The download didn't match its checksum, so it was discarded.");
+                        }
+                    }
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    error = "This folder is read-only for the app. Move the exe somewhere you can write to (like your Desktop or Documents) and try again.";
+                }
+                catch (Exception ex) { error = ex.Message; }
+                if (error != null) { try { File.Delete(NewPath); } catch { } }
+                try { ui.BeginInvoke(done, error); } catch { }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        // Swaps the downloaded exe in and launches it. Returns an error message, or null on success.
+        public static string InstallAndRestart()
+        {
+            try
+            {
+                if (File.Exists(OldPath)) File.Delete(OldPath);
+                File.Move(ExePath, OldPath);          // Windows allows renaming a running exe
+                try { File.Move(NewPath, ExePath); }
+                catch { File.Move(OldPath, ExePath); throw; }
+                Process.Start(ExePath, "--wait-pid " + Process.GetCurrentProcess().Id);
+                return null;
+            }
+            catch (Exception ex) { return ex.Message; }
+        }
+
+        public static void CleanupOldFiles()
+        {
+            foreach (string p in new[] { OldPath, NewPath })
+            {
+                for (int i = 0; i < 10 && File.Exists(p); i++)
+                {
+                    try { File.Delete(p); } catch { Thread.Sleep(200); }
+                }
+            }
+        }
+    }
+
+    // ===================================================================== native
+    static class Native
+    {
+        [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+        [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint mod, uint vk);
+        [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+        [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+        [DllImport("user32.dll")] public static extern bool ReleaseCapture();
+        [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+        [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint n, INPUT[] inputs, int size);
+        [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint p);
+        [DllImport("winmm.dll")] public static extern uint timeEndPeriod(uint p);
+        [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public IntPtr dwExtraInfo; }
+        [StructLayout(LayoutKind.Sequential)]
+        public struct INPUT { public uint type; public MOUSEINPUT mi; }
+
+        public const uint LEFTDOWN = 0x02, LEFTUP = 0x04, RIGHTDOWN = 0x08, RIGHTUP = 0x10, MIDDLEDOWN = 0x20, MIDDLEUP = 0x40;
+
+        public static void Click(uint down, uint up)
+        {
+            INPUT[] inp = new INPUT[2];
+            inp[0].type = 0; inp[0].mi.dwFlags = down;
+            inp[1].type = 0; inp[1].mi.dwFlags = up;
+            SendInput(2, inp, Marshal.SizeOf(typeof(INPUT)));
+        }
+    }
+
+    // ===================================================================== theme
+    static class Theme
+    {
+        public static readonly Color Bg = C(0x313338), Card = C(0x2B2D31), Input = C(0x1E1F22), Title = C(0x1E1F22),
+            Accent = C(0x5865F2), AccentHover = C(0x4752C4), AccentDown = C(0x3C45A5),
+            Red = C(0xDA373C), RedHover = C(0xA12D2F), RedDown = C(0x8F2629),
+            Grey = C(0x4E5058), GreyHover = C(0x6D6F78), GreyDown = C(0x80848E),
+            Green = C(0x23A55A), Text = C(0xDBDEE1), Muted = C(0x949BA4), Header = C(0xB5BAC1),
+            Hover = C(0x35373C);
+
+        public static float Scale = 1f;
+        public static int S(float v) { return (int)Math.Round(v * Scale); }
+
+        public static readonly Font Body = new Font("Segoe UI", 9.5f);
+        public static readonly Font Small = new Font("Segoe UI", 8.5f);
+        public static readonly Font HeaderFont = new Font("Segoe UI", 8f, FontStyle.Bold);
+        public static readonly Font TitleFont = new Font("Segoe UI Semibold", 9.5f);
+        public static readonly Font ButtonFont = new Font("Segoe UI Semibold", 9.5f);
+        public static readonly Font BigButtonFont = new Font("Segoe UI Semibold", 11f);
+
+        static Color C(int rgb) { return Color.FromArgb(255, (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255); }
+
+        public static Color Mix(Color a, Color b, float t)
+        {
+            return Color.FromArgb(255, (int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
+        }
+
+        public static GraphicsPath Round(RectangleF r, float rad)
+        {
+            GraphicsPath p = new GraphicsPath();
+            float d = rad * 2;
+            if (d <= 0) { p.AddRectangle(r); return p; }
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        public static void FillRound(Graphics g, RectangleF r, float rad, Color c)
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath p = Round(r, rad)) using (SolidBrush b = new SolidBrush(c)) g.FillPath(b, p);
+        }
+
+        // TwinTap logo on a 64-unit grid: blurple tile, light pointer behind, white pointer in front.
+        static readonly float[] PointerShape = { 0, 0, 0, 32, 8, 24, 14, 36, 19.5f, 33.8f, 13.6f, 22.4f, 25, 21.6f };
+        public static void DrawLogo(Graphics g, float x, float y, float size)
+        {
+            float u = size / 64f;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            FillRound(g, new RectangleF(x, y, size, size), 15 * u, Accent);
+            DrawPointer(g, x + 14 * u, y + 9 * u, 0.95f * u, Color.FromArgb(255, 0xAE, 0xB5, 0xFA));
+            DrawPointer(g, x + 26 * u, y + 19 * u, 0.95f * u, Color.White);
+        }
+        static void DrawPointer(Graphics g, float x, float y, float s, Color c)
+        {
+            PointF[] pts = new PointF[PointerShape.Length / 2];
+            for (int i = 0; i < pts.Length; i++) pts[i] = new PointF(x + PointerShape[i * 2] * s, y + PointerShape[i * 2 + 1] * s);
+            using (SolidBrush b = new SolidBrush(c)) g.FillPolygon(b, pts);
+        }
+
+        // Colour of whatever a control sits on (cards paint their own fill).
+        public static Color SurfaceOf(Control c)
+        {
+            if (c.Parent is Card) return Card;
+            return c.Parent != null ? c.Parent.BackColor : Bg;
+        }
+
+        public static void DrawCentered(Graphics g, string text, Font f, Rectangle r, Color c)
+        {
+            TextRenderer.DrawText(g, text, f, r, c, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    // ===================================================================== custom controls
+    class Smooth : Control
+    {
+        public Smooth()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint |
+                     ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
+            Font = Theme.Body;
+        }
+    }
+
+    class Card : Smooth
+    {
+        public string Header;
+        List<KeyValuePair<string, Point>> captions = new List<KeyValuePair<string, Point>>();
+        public Card(string header) { Header = header; BackColor = Theme.Bg; }
+        public void AddCaption(string text, int x, int y) { captions.Add(new KeyValuePair<string, Point>(text, new Point(Theme.S(x), Theme.S(y)))); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Theme.SurfaceOf(this));
+            Theme.FillRound(g, new RectangleF(0, 0, Width - 1, Height - 1), Theme.S(10), Theme.Card);
+            if (!string.IsNullOrEmpty(Header))
+                TextRenderer.DrawText(g, Header.ToUpperInvariant(), Theme.HeaderFont, new Point(Theme.S(16), Theme.S(12)), Theme.Header);
+            foreach (KeyValuePair<string, Point> c in captions)
+                TextRenderer.DrawText(g, c.Key, Theme.Small, c.Value, Theme.Muted);
+        }
+    }
+
+    class RoundButton : Smooth
+    {
+        public Color Fill, HoverFill, DownFill;
+        public Font TextFont = Theme.ButtonFont;
+        public float Radius = 6;
+        bool hover, down;
+
+        public RoundButton(string text, Color fill, Color hoverFill, Color downFill)
+        {
+            Text = text; Fill = fill; HoverFill = hoverFill; DownFill = downFill;
+            Cursor = Cursors.Hand;
+        }
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; down = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { down = true; Invalidate(); } base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { down = false; Invalidate(); base.OnMouseUp(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Cursor = Enabled ? Cursors.Hand : Cursors.Default; Invalidate(); base.OnEnabledChanged(e); }
+        protected override void OnTextChanged(EventArgs e) { Invalidate(); base.OnTextChanged(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Color surface = Theme.SurfaceOf(this);
+            g.Clear(surface);
+            Color c = !Enabled ? Theme.Mix(Fill, surface, 0.6f) : down ? DownFill : hover ? HoverFill : Fill;
+            Theme.FillRound(g, new RectangleF(0, 0, Width - 1, Height - 1), Theme.S(Radius), c);
+            Color tc = Enabled ? Color.White : Theme.Mix(Color.White, surface, 0.55f);
+            Theme.DrawCentered(g, Text, TextFont, ClientRectangle, tc);
+        }
+    }
+
+    class Segmented : Smooth
+    {
+        string[] items;
+        int sel, hover = -1;
+        public event EventHandler SelectedChanged;
+
+        public Segmented(params string[] items) { this.items = items; Cursor = Cursors.Hand; }
+
+        public int SelectedIndex
+        {
+            get { return sel; }
+            set { if (sel != value) { sel = value; Invalidate(); if (SelectedChanged != null) SelectedChanged(this, EventArgs.Empty); } }
+        }
+
+        Rectangle SegRect(int i)
+        {
+            int pad = Theme.S(3);
+            float w = (Width - pad * 2) / (float)items.Length;
+            return new Rectangle(pad + (int)(w * i), pad, (int)w, Height - pad * 2);
+        }
+        int HitTest(Point p)
+        {
+            for (int i = 0; i < items.Length; i++) if (SegRect(i).Contains(p)) return i;
+            return -1;
+        }
+        protected override void OnMouseMove(MouseEventArgs e) { int h = HitTest(e.Location); if (h != hover) { hover = h; Invalidate(); } base.OnMouseMove(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = -1; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { int h = HitTest(e.Location); if (e.Button == MouseButtons.Left && h >= 0) SelectedIndex = h; base.OnMouseDown(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Cursor = Enabled ? Cursors.Hand : Cursors.Default; Invalidate(); base.OnEnabledChanged(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Theme.SurfaceOf(this));
+            Theme.FillRound(g, new RectangleF(0, 0, Width - 1, Height - 1), Theme.S(8), Theme.Input);
+            for (int i = 0; i < items.Length; i++)
+            {
+                Rectangle r = SegRect(i);
+                Color tc;
+                if (i == sel)
+                {
+                    Theme.FillRound(g, new RectangleF(r.X, r.Y, r.Width - 1, r.Height - 1), Theme.S(6),
+                        Enabled ? Theme.Accent : Theme.Mix(Theme.Accent, Theme.Input, 0.6f));
+                    tc = Enabled ? Color.White : Theme.Mix(Color.White, Theme.Input, 0.5f);
+                }
+                else
+                {
+                    if (Enabled && i == hover)
+                        Theme.FillRound(g, new RectangleF(r.X, r.Y, r.Width - 1, r.Height - 1), Theme.S(6), Theme.Hover);
+                    tc = !Enabled ? Theme.Mix(Theme.Muted, Theme.Input, 0.5f) : i == hover ? Theme.Text : Theme.Muted;
+                }
+                Theme.DrawCentered(g, items[i], Theme.ButtonFont, r, tc);
+            }
+        }
+    }
+
+    class NumInput : Smooth
+    {
+        TextBox tb;
+        long min, max, val;
+        bool locked, focused;
+        public string Prefix;
+
+        public NumInput(long min, long max, long value, string prefix)
+        {
+            this.min = min; this.max = max; val = value; Prefix = prefix;
+            Cursor = Cursors.IBeam;
+            tb = new TextBox { BorderStyle = BorderStyle.None, BackColor = Theme.Input, ForeColor = Theme.Text, Font = Theme.Body, Text = value.ToString() };
+            tb.KeyPress += (s, e) =>
+            {
+                if (!char.IsControl(e.KeyChar) && !char.IsDigit(e.KeyChar) && !(e.KeyChar == '-' && this.min < 0)) e.Handled = true;
+            };
+            tb.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Up) { Step(1); e.Handled = e.SuppressKeyPress = true; }
+                else if (e.KeyCode == Keys.Down) { Step(-1); e.Handled = e.SuppressKeyPress = true; }
+                else if (e.KeyCode == Keys.Enter) { Commit(); e.Handled = e.SuppressKeyPress = true; }
+            };
+            tb.MouseWheel += (s, e) => Step(e.Delta > 0 ? 1 : -1);
+            tb.GotFocus += (s, e) => { focused = true; Invalidate(); };
+            tb.LostFocus += (s, e) => { focused = false; Commit(); Invalidate(); };
+            Controls.Add(tb);
+        }
+
+        public bool Locked
+        {
+            get { return locked; }
+            set { locked = value; tb.ReadOnly = value; tb.ForeColor = value ? Theme.Mix(Theme.Text, Theme.Input, 0.55f) : Theme.Text; Invalidate(); }
+        }
+
+        public long Value
+        {
+            get { Commit(); return val; }
+            set { val = Math.Max(min, Math.Min(max, value)); tb.Text = val.ToString(); }
+        }
+
+        void Commit()
+        {
+            long v;
+            if (long.TryParse(tb.Text, out v)) val = Math.Max(min, Math.Min(max, v));
+            if (tb.Text != val.ToString()) tb.Text = val.ToString();
+        }
+
+        void Step(int d)
+        {
+            if (locked) return;
+            Commit();
+            Value = val + d;
+            tb.SelectionStart = tb.Text.Length;
+        }
+
+        int PrefixWidth()
+        {
+            if (string.IsNullOrEmpty(Prefix)) return 0;
+            return TextRenderer.MeasureText(Prefix, Theme.ButtonFont).Width + Theme.S(2);
+        }
+
+        protected override void OnLayout(LayoutEventArgs e)
+        {
+            base.OnLayout(e);
+            if (tb == null) return;
+            int x = Theme.S(10) + PrefixWidth();
+            tb.SetBounds(x, (Height - tb.Height) / 2, Math.Max(10, Width - x - Theme.S(8)), tb.Height);
+        }
+        protected override void OnMouseDown(MouseEventArgs e) { tb.Focus(); tb.SelectAll(); base.OnMouseDown(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Theme.SurfaceOf(this));
+            RectangleF r = new RectangleF(0.5f, 0.5f, Width - 2, Height - 2);
+            Theme.FillRound(g, r, Theme.S(6), Theme.Input);
+            if (focused && !locked)
+                using (GraphicsPath p = Theme.Round(r, Theme.S(6))) using (Pen pen = new Pen(Theme.Accent, Math.Max(1f, Theme.Scale)))
+                    g.DrawPath(pen, p);
+            if (!string.IsNullOrEmpty(Prefix))
+                TextRenderer.DrawText(g, Prefix, Theme.ButtonFont, new Rectangle(Theme.S(10), 0, PrefixWidth(), Height), Theme.Muted,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+        }
+    }
+
+    class StatusPill : Smooth
+    {
+        public Color Dot = Theme.Muted;
+        public void Set(string text, Color dot) { Text = text; Dot = dot; Invalidate(); }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Theme.SurfaceOf(this));
+            Theme.FillRound(g, new RectangleF(0, 0, Width - 1, Height - 1), Height / 2f - 1, Theme.Input);
+            int d = Theme.S(9);
+            using (SolidBrush b = new SolidBrush(Dot)) g.FillEllipse(b, Theme.S(12), (Height - d) / 2f, d, d);
+            int x = Theme.S(12) + d + Theme.S(8);
+            TextRenderer.DrawText(g, Text, Theme.ButtonFont, new Rectangle(x, 0, Width - x - Theme.S(10), Height), Theme.Text,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    class TitleBar : Smooth
+    {
+        Form form;
+        int hover; // 0 none, 1 minimise, 2 close, 3 update badge, 4 version
+        string badge;
+        public string VersionText = "v" + AppInfo.Version;
+        public event EventHandler BadgeClick, VersionClick;
+        public TitleBar(Form f) { form = f; BackColor = Theme.Title; Text = f.Text; }
+
+        // Text shown in the blurple pill (e.g. "Update to v1.1.0"); null hides it.
+        public string Badge { get { return badge; } set { badge = value; Invalidate(); } }
+
+        Rectangle MinRect { get { return new Rectangle(Width - Theme.S(92), 0, Theme.S(46), Height); } }
+        Rectangle CloseRect { get { return new Rectangle(Width - Theme.S(46), 0, Theme.S(46), Height); } }
+        int LogoRight { get { return Theme.S(12) + Theme.S(18) + Theme.S(8); } }
+        Rectangle VersionRect
+        {
+            get
+            {
+                int x = LogoRight + TextRenderer.MeasureText(Text, Theme.TitleFont).Width + Theme.S(4);
+                int w = TextRenderer.MeasureText(VersionText, Theme.Small).Width + Theme.S(8);
+                return new Rectangle(x, 0, w, Height);
+            }
+        }
+        Rectangle BadgeRect
+        {
+            get
+            {
+                if (string.IsNullOrEmpty(badge)) return Rectangle.Empty;
+                int w = TextRenderer.MeasureText(badge, Theme.HeaderFont).Width + Theme.S(20), h = Theme.S(22);
+                return new Rectangle(MinRect.X - Theme.S(8) - w, (Height - h) / 2, w, h);
+            }
+        }
+        int HitTest(Point p)
+        {
+            if (CloseRect.Contains(p)) return 2;
+            if (MinRect.Contains(p)) return 1;
+            if (BadgeRect.Contains(p)) return 3;
+            if (VersionRect.Contains(p)) return 4;
+            return 0;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            int h = HitTest(e.Location);
+            if (h != hover) { hover = h; Cursor = h >= 3 ? Cursors.Hand : Cursors.Default; Invalidate(); }
+            base.OnMouseMove(e);
+        }
+        protected override void OnMouseLeave(EventArgs e) { hover = 0; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && HitTest(e.Location) == 0)
+            {
+                Native.ReleaseCapture();
+                Native.SendMessage(form.Handle, 0xA1 /*WM_NCLBUTTONDOWN*/, (IntPtr)2 /*HTCAPTION*/, IntPtr.Zero);
+            }
+            base.OnMouseDown(e);
+        }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                int h = HitTest(e.Location);
+                if (h == 2) form.Close();
+                else if (h == 1) { hover = 0; form.WindowState = FormWindowState.Minimized; }
+                else if (h == 3 && BadgeClick != null) BadgeClick(this, EventArgs.Empty);
+                else if (h == 4 && VersionClick != null) VersionClick(this, EventArgs.Empty);
+            }
+            base.OnMouseUp(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Theme.Title);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            // Logo: blurple rounded square with two pointers (same drawing as app.ico)
+            int ls = Theme.S(18), lx = Theme.S(12), ly = (Height - ls) / 2;
+            Theme.DrawLogo(g, lx, ly, ls);
+
+            TextRenderer.DrawText(g, Text, Theme.TitleFont, new Rectangle(lx + ls + Theme.S(8), 0, Theme.S(200), Height), Theme.Text,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+
+            Rectangle vr = VersionRect;
+            TextRenderer.DrawText(g, VersionText, Theme.Small, vr, hover == 4 ? Theme.Text : Theme.Muted,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+
+            if (!string.IsNullOrEmpty(badge))
+            {
+                Rectangle br = BadgeRect;
+                Theme.FillRound(g, new RectangleF(br.X, br.Y, br.Width - 1, br.Height - 1), br.Height / 2f - 1, hover == 3 ? Theme.AccentHover : Theme.Accent);
+                Theme.DrawCentered(g, badge, Theme.HeaderFont, br, Color.White);
+            }
+
+            // Window buttons
+            if (hover == 1) using (SolidBrush b = new SolidBrush(Theme.Hover)) g.FillRectangle(b, MinRect);
+            if (hover == 2) using (SolidBrush b = new SolidBrush(Theme.Red)) g.FillRectangle(b, CloseRect);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float s = Theme.S(5);
+            using (Pen p = new Pen(hover == 1 ? Color.White : Theme.Muted, Math.Max(1f, Theme.Scale)))
+            {
+                Rectangle m = MinRect; float cx = m.X + m.Width / 2f, cy = m.Height / 2f;
+                g.DrawLine(p, cx - s, cy, cx + s, cy);
+            }
+            using (Pen p = new Pen(hover == 2 ? Color.White : Theme.Muted, Math.Max(1f, Theme.Scale)))
+            {
+                Rectangle c = CloseRect; float cx = c.X + c.Width / 2f, cy = c.Height / 2f;
+                g.DrawLine(p, cx - s, cy - s, cx + s, cy + s);
+                g.DrawLine(p, cx - s, cy + s, cx + s, cy - s);
+            }
+        }
+    }
+
+    // ===================================================================== pick overlay
+    class PickOverlay : Form
+    {
+        Point picked;
+        public Point Picked { get { return picked; } }
+        public PickOverlay()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            Bounds = SystemInformation.VirtualScreen;
+            TopMost = true;
+            ShowInTaskbar = false;
+            BackColor = Color.Black;
+            Opacity = 0.45;
+            Cursor = Cursors.Cross;
+            KeyPreview = true;
+            DoubleBuffered = true;
+            MouseDown += delegate { picked = Control.MousePosition; DialogResult = DialogResult.OK; };
+            KeyDown += delegate (object s, KeyEventArgs e) { if (e.KeyCode == Keys.Escape) DialogResult = DialogResult.Cancel; };
+            MouseMove += delegate { Invalidate(); };
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Point p = Control.MousePosition;
+            Point c = PointToClient(p);
+            using (Pen pen = new Pen(Theme.Accent, Math.Max(1f, Theme.Scale)))
+            {
+                g.DrawLine(pen, 0, c.Y, ClientSize.Width, c.Y);
+                g.DrawLine(pen, c.X, 0, c.X, ClientSize.Height);
+            }
+            string line1 = "Click to set position", line2 = "X " + p.X + "   Y " + p.Y + "   ·   Esc to cancel";
+            Size s1 = TextRenderer.MeasureText(line1, Theme.BigButtonFont), s2 = TextRenderer.MeasureText(line2, Theme.Body);
+            int pad = Theme.S(14), w = Math.Max(s1.Width, s2.Width) + pad * 2, h = s1.Height + s2.Height + pad * 2;
+            int x = c.X + Theme.S(18), y = c.Y + Theme.S(18);
+            if (x + w > ClientSize.Width) x = c.X - w - Theme.S(18);
+            if (y + h > ClientSize.Height) y = c.Y - h - Theme.S(18);
+            Theme.FillRound(g, new RectangleF(x, y, w, h), Theme.S(10), Theme.Card);
+            TextRenderer.DrawText(g, line1, Theme.BigButtonFont, new Point(x + pad, y + pad), Color.White);
+            TextRenderer.DrawText(g, line2, Theme.Body, new Point(x + pad, y + pad + s1.Height), Theme.Muted);
+        }
+    }
+
+    // ===================================================================== main window
+    class MainForm : Form
+    {
+        const int HOTKEY_ID = 1;
+        const int WM_HOTKEY = 0x0312;
+
+        NumInput inH, inM, inS, inMs, inRand, inTimes, inX, inY;
+        Segmented segButton, segType, segRepeat, segPos;
+        RoundButton btnStart, btnStop, btnPick, btnHotkey;
+        StatusPill status;
+        bool useRegion;
+
+        volatile bool running;
+        Thread worker;
+        ManualResetEvent stopEvent = new ManualResetEvent(false);
+        long clickCount;
+        Keys currentHotkey = Keys.F6;
+        bool capturingHotkey;
+        TitleBar title;
+        UpdateInfo pendingUpdate;
+        bool updateBusy;
+
+        static int S(float v) { return Theme.S(v); }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ClassStyle |= 0x20000;   // CS_DROPSHADOW
+                cp.Style |= 0x20000;        // WS_MINIMIZEBOX (taskbar minimise/restore)
+                return cp;
+            }
+        }
+
+        public MainForm()
+        {
+            Text = AppInfo.Name;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.CenterScreen;
+            BackColor = Theme.Bg;
+            Font = Theme.Body;
+            KeyPreview = true;
+            DoubleBuffered = true;
+            ClientSize = new Size(S(480), S(612));
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+
+            title = new TitleBar(this);
+            Place(this, title, 0, 0, 480, 36);
+            title.BadgeClick += delegate { InstallUpdate(); };
+            title.VersionClick += delegate { CheckForUpdates(true); };
+
+            // ---- Interval
+            Card cInterval = new Card("Click interval");
+            Place(this, cInterval, 12, 48, 456, 100);
+            string[] caps = { "Hours", "Minutes", "Seconds", "Milliseconds", "Random ± ms" };
+            NumInput[] ins = new NumInput[5];
+            long[] maxes = { 99, 59, 59, 999, 100000 };
+            long[] defs = { 0, 0, 0, 100, 0 };
+            for (int i = 0; i < 5; i++)
+            {
+                int x = 16 + i * 87;
+                cInterval.AddCaption(caps[i], x, 34);
+                ins[i] = new NumInput(0, maxes[i], defs[i], null);
+                Place(cInterval, ins[i], x, 54, 76, 32);
+            }
+            inH = ins[0]; inM = ins[1]; inS = ins[2]; inMs = ins[3]; inRand = ins[4];
+
+            // ---- Options
+            Card cOpt = new Card("Click options");
+            Place(this, cOpt, 12, 160, 456, 100);
+            cOpt.AddCaption("Mouse button", 16, 34);
+            cOpt.AddCaption("Click type", 280, 34);
+            segButton = new Segmented("Left", "Right", "Middle");
+            segType = new Segmented("Single", "Double");
+            Place(cOpt, segButton, 16, 54, 250, 34);
+            Place(cOpt, segType, 280, 54, 160, 34);
+
+            // ---- Repeat
+            Card cRep = new Card("Repeat");
+            Place(this, cRep, 12, 272, 456, 100);
+            cRep.AddCaption("Mode", 16, 34);
+            cRep.AddCaption("Number of clicks", 280, 34);
+            segRepeat = new Segmented("Until stopped", "Fixed count");
+            inTimes = new NumInput(1, 100000000, 100, null);
+            Place(cRep, segRepeat, 16, 54, 250, 34);
+            Place(cRep, inTimes, 280, 54, 160, 34);
+            segRepeat.SelectedChanged += delegate { UpdateRepeatLock(); };
+
+            // ---- Position
+            Card cPos = new Card("Cursor position");
+            Place(this, cPos, 12, 384, 456, 100);
+            cPos.AddCaption("Click at", 16, 34);
+            cPos.AddCaption("Fixed spot", 196, 34);
+            segPos = new Segmented("Cursor", "Fixed spot");
+            btnPick = new RoundButton("Pick", Theme.Grey, Theme.GreyHover, Theme.GreyDown);
+            inX = new NumInput(-100000, 100000, 0, "X");
+            inY = new NumInput(-100000, 100000, 0, "Y");
+            Place(cPos, segPos, 16, 54, 170, 34);
+            Place(cPos, btnPick, 196, 54, 100, 34);
+            Place(cPos, inX, 306, 54, 64, 34);
+            Place(cPos, inY, 376, 54, 64, 34);
+            btnPick.Click += delegate { PickLocation(); };
+
+            // ---- Start / Stop
+            btnStart = new RoundButton("", Theme.Accent, Theme.AccentHover, Theme.AccentDown) { TextFont = Theme.BigButtonFont, Radius = 8 };
+            btnStop = new RoundButton("", Theme.Red, Theme.RedHover, Theme.RedDown) { TextFont = Theme.BigButtonFont, Radius = 8, Enabled = false };
+            Place(this, btnStart, 12, 496, 222, 44);
+            Place(this, btnStop, 246, 496, 222, 44);
+            btnStart.Click += delegate { StartClicking(); };
+            btnStop.Click += delegate { StopClicking(); };
+
+            // ---- Footer
+            Card cFoot = new Card(null);
+            Place(this, cFoot, 12, 552, 456, 48);
+            cFoot.AddCaption("Start / stop hotkey", 16, 15);
+            btnHotkey = new RoundButton("F6", Theme.Grey, Theme.GreyHover, Theme.GreyDown);
+            status = new StatusPill();
+            Place(cFoot, btnHotkey, 136, 8, 90, 32);
+            Place(cFoot, status, 236, 8, 204, 32);
+            btnHotkey.Click += delegate { BeginHotkeyCapture(); };
+            status.Set("Stopped", Theme.Muted);
+
+            UpdateRepeatLock();
+            UpdateButtonText();
+        }
+
+        void Place(Control parent, Control c, int x, int y, int w, int h)
+        {
+            c.SetBounds(S(x), S(y), S(w), S(h));
+            parent.Controls.Add(c);
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            ActiveControl = null;
+            CheckForUpdates(false);
+        }
+
+        // ---------------------------------------------------------- updates
+        void CheckForUpdates(bool manual)
+        {
+            if (updateBusy) return;
+            if (!Updater.Enabled)
+            {
+                if (manual) MessageBox.Show(this, "You're on v" + AppInfo.Version + ".\n\nUpdate checks aren't set up in this build yet.", AppInfo.Name);
+                return;
+            }
+            if (manual && pendingUpdate != null) { InstallUpdate(); return; }
+            updateBusy = true;
+            if (manual) title.VersionText = "checking…";
+            title.Invalidate();
+            Thread t = new Thread(delegate ()
+            {
+                UpdateInfo info = null; string err = null;
+                try { info = Updater.Check(); } catch (Exception ex) { err = ex.Message; }
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        updateBusy = false;
+                        title.VersionText = "v" + AppInfo.Version;
+                        title.Invalidate();
+                        if (info != null)
+                        {
+                            pendingUpdate = info;
+                            title.Badge = "Update to v" + info.Version;
+#if UPDATE_TEST
+                            manual = true; // test build installs straight away
+#endif
+                            if (manual) InstallUpdate();
+                        }
+                        else if (manual)
+                        {
+                            MessageBox.Show(this, err != null ? "Couldn't check for updates:\n" + err : "You're on the latest version (v" + AppInfo.Version + ").", AppInfo.Name);
+                        }
+                    });
+                }
+                catch { }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        void InstallUpdate()
+        {
+            if (pendingUpdate == null || updateBusy) return;
+#if !UPDATE_TEST
+            if (MessageBox.Show(this, "Version " + pendingUpdate.Version + " is available (you have " + AppInfo.Version + ").\n\nDownload and install it now? " + AppInfo.Name + " will restart.",
+                    AppInfo.Name, MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes) return;
+#endif
+
+            StopClicking();
+            updateBusy = true;
+            title.Badge = "Downloading…";
+            Updater.Download(pendingUpdate, this,
+                p => { title.Badge = "Downloading " + p + "%"; },
+                err =>
+                {
+                    if (err == null) err = Updater.InstallAndRestart();
+                    if (err == null) { Close(); return; }
+                    updateBusy = false;
+                    title.Badge = "Update to v" + pendingUpdate.Version;
+                    MessageBox.Show(this, "The update failed:\n" + err, AppInfo.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                });
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            // Windows 11: native rounded corners + dark border. Fallback (Win10): clip to a rounded region.
+            int pref = 2; // DWMWCP_ROUND
+            useRegion = Native.DwmSetWindowAttribute(Handle, 33, ref pref, 4) != 0;
+            int border = 0x00221F1E; // COLORREF (BGR) of #1E1F22
+            Native.DwmSetWindowAttribute(Handle, 34, ref border, 4);
+            int dark = 1;
+            Native.DwmSetWindowAttribute(Handle, 20, ref dark, 4);
+            ApplyRegion();
+            RegisterCurrentHotkey(true);
+        }
+        protected override void OnResize(EventArgs e) { base.OnResize(e); ApplyRegion(); }
+        void ApplyRegion()
+        {
+            if (!useRegion || Width == 0) return;
+            using (GraphicsPath p = Theme.Round(new RectangleF(0, 0, Width, Height), S(10))) Region = new Region(p);
+        }
+
+        // ---------------------------------------------------------- hotkey
+        static string KeyName(Keys k)
+        {
+            string s = k.ToString();
+            if (s.Length == 2 && s[0] == 'D' && char.IsDigit(s[1])) return s.Substring(1);
+            if (s.StartsWith("NumPad")) return "Num " + s.Substring(6);
+            return s;
+        }
+        void UpdateButtonText()
+        {
+            btnStart.Text = "Start  (" + KeyName(currentHotkey) + ")";
+            btnStop.Text = "Stop  (" + KeyName(currentHotkey) + ")";
+            if (!capturingHotkey) btnHotkey.Text = KeyName(currentHotkey);
+        }
+        bool RegisterCurrentHotkey(bool warn)
+        {
+            bool ok = Native.RegisterHotKey(Handle, HOTKEY_ID, 0x4000 /*MOD_NOREPEAT*/, (uint)currentHotkey);
+            if (!ok && warn) MessageBox.Show(this, "Couldn't register hotkey " + KeyName(currentHotkey) + " - another program may be using it.", "Auto Clicker");
+            return ok;
+        }
+        void BeginHotkeyCapture()
+        {
+            if (running) return;
+            if (capturingHotkey) { EndHotkeyCapture(currentHotkey); return; }
+            capturingHotkey = true;
+            Native.UnregisterHotKey(Handle, HOTKEY_ID);
+            btnHotkey.Text = "Press a key";
+            btnHotkey.Fill = Theme.Accent; btnHotkey.HoverFill = Theme.AccentHover; btnHotkey.DownFill = Theme.AccentDown;
+            btnHotkey.Invalidate();
+            ActiveControl = null;
+        }
+        void EndHotkeyCapture(Keys key)
+        {
+            capturingHotkey = false;
+            Keys old = currentHotkey;
+            currentHotkey = key;
+            if (!RegisterCurrentHotkey(false))
+            {
+                MessageBox.Show(this, "Couldn't use " + KeyName(key) + " as a hotkey - another program may be using it.", "Auto Clicker");
+                currentHotkey = old;
+                RegisterCurrentHotkey(true);
+            }
+            btnHotkey.Fill = Theme.Grey; btnHotkey.HoverFill = Theme.GreyHover; btnHotkey.DownFill = Theme.GreyDown;
+            UpdateButtonText();
+            btnHotkey.Invalidate();
+        }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (capturingHotkey)
+            {
+                Keys k = e.KeyCode;
+                e.Handled = e.SuppressKeyPress = true;
+                if (k == Keys.ShiftKey || k == Keys.ControlKey || k == Keys.Menu || k == Keys.LWin || k == Keys.RWin) return;
+                EndHotkeyCapture(k == Keys.Escape ? currentHotkey : k);
+                return;
+            }
+            base.OnKeyDown(e);
+        }
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            // Let the capture see keys like Tab/arrows/Enter before dialog navigation eats them.
+            if (capturingHotkey && (msg.Msg == 0x100 || msg.Msg == 0x104))
+            {
+                OnKeyDown(new KeyEventArgs(keyData));
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == HOTKEY_ID)
+            {
+                if (running) StopClicking(); else StartClicking();
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        // ---------------------------------------------------------- position picking
+        void PickLocation()
+        {
+            Hide();
+            Thread.Sleep(150);
+            using (PickOverlay o = new PickOverlay())
+            {
+                if (o.ShowDialog() == DialogResult.OK)
+                {
+                    Point p = o.Picked;
+                    inX.Value = p.X;
+                    inY.Value = p.Y;
+                    segPos.SelectedIndex = 1;
+                }
+            }
+            Show();
+            Activate();
+        }
+
+        // ---------------------------------------------------------- clicking
+        void UpdateRepeatLock() { inTimes.Locked = running || segRepeat.SelectedIndex == 0; }
+
+        void SetInputsEnabled(bool en)
+        {
+            foreach (Segmented s in new[] { segButton, segType, segRepeat, segPos }) s.Enabled = en;
+            foreach (NumInput n in new[] { inH, inM, inS, inMs, inRand, inX, inY }) n.Locked = !en;
+            btnPick.Enabled = btnHotkey.Enabled = btnStart.Enabled = en;
+            btnStop.Enabled = !en;
+            UpdateRepeatLock();
+        }
+
+        void StartClicking()
+        {
+            if (running || capturingHotkey) return;
+            long interval = inH.Value * 3600000L + inM.Value * 60000L + inS.Value * 1000L + inMs.Value;
+            if (interval < 1) interval = 1;
+            int rand = (int)inRand.Value;
+            uint down, up;
+            switch (segButton.SelectedIndex)
+            {
+                case 1: down = Native.RIGHTDOWN; up = Native.RIGHTUP; break;
+                case 2: down = Native.MIDDLEDOWN; up = Native.MIDDLEUP; break;
+                default: down = Native.LEFTDOWN; up = Native.LEFTUP; break;
+            }
+            bool dbl = segType.SelectedIndex == 1;
+            long maxClicks = segRepeat.SelectedIndex == 1 ? inTimes.Value : -1;
+            bool fixedPos = segPos.SelectedIndex == 1;
+            int fx = (int)inX.Value, fy = (int)inY.Value;
+
+            clickCount = 0;
+            running = true;
+            stopEvent.Reset();
+            ActiveControl = null;
+            SetInputsEnabled(false);
+            status.Set("Running", Theme.Green);
+
+            worker = new Thread(delegate () { ClickLoop(interval, rand, down, up, dbl, maxClicks, fixedPos, fx, fy); });
+            worker.IsBackground = true;
+            worker.Start();
+        }
+
+        void ClickLoop(long interval, int rand, uint down, uint up, bool dbl, long maxClicks, bool fixedPos, int fx, int fy)
+        {
+            Native.timeBeginPeriod(1);
+            Random rng = new Random();
+            Stopwatch sw = Stopwatch.StartNew();
+            Stopwatch ui = Stopwatch.StartNew();
+            long next = 0;
+            try
+            {
+                while (running)
+                {
+                    if (fixedPos) Native.SetCursorPos(fx, fy);
+                    Native.Click(down, up);
+                    if (dbl) Native.Click(down, up);
+                    clickCount++;
+
+                    if (ui.ElapsedMilliseconds >= 50) { ui.Restart(); ReportCount(); }
+                    if (maxClicks > 0 && clickCount >= maxClicks) break;
+
+                    long delay = interval;
+                    if (rand > 0) delay = Math.Max(1, interval + rng.Next(-rand, rand + 1));
+                    next += delay;
+                    long wait = next - sw.ElapsedMilliseconds;
+                    if (wait < 0) { next = sw.ElapsedMilliseconds; wait = 0; } // fell behind; don't burst to catch up
+                    if (wait > 0 && stopEvent.WaitOne((int)Math.Min(wait, int.MaxValue))) break;
+                }
+            }
+            finally
+            {
+                Native.timeEndPeriod(1);
+                running = false;
+                try { BeginInvoke((MethodInvoker)delegate { OnStopped(); }); } catch { }
+            }
+        }
+
+        void ReportCount()
+        {
+            long c = clickCount;
+            try { BeginInvoke((MethodInvoker)delegate { if (running) status.Set("Running  ·  " + c.ToString("N0") + " clicks", Theme.Green); }); } catch { }
+        }
+
+        void StopClicking()
+        {
+            running = false;
+            stopEvent.Set();
+        }
+
+        void OnStopped()
+        {
+            SetInputsEnabled(true);
+            status.Set("Stopped  ·  " + clickCount.ToString("N0") + " clicks", Theme.Muted);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            StopClicking();
+            Native.UnregisterHotKey(Handle, HOTKEY_ID);
+            base.OnFormClosing(e);
+        }
+    }
+}
