@@ -4,7 +4,7 @@ A small, dark-themed auto clicker for Windows. Made by JC Labs. Licence: GPL-3.0
 
 Downloads: [github.com/JakeCoolnia/TwinTap](https://github.com/JakeCoolnia/TwinTap/releases) · [jclabs.pages.dev/twintap](https://jclabs.pages.dev/twintap)
 
-TwinTap is one C# file built into a single `TwinTap.exe` (about 40 KB). It runs on the .NET Framework 4.x that comes with Windows 10 and 11, so it needs no installer, runtime or NuGet packages, and it never writes settings files.
+TwinTap is one C# file built into a single `TwinTap.exe` (about 50 KB). It runs on the .NET Framework 4.x that comes with Windows 10 and 11, so it needs no installer, runtime or NuGet packages, and it never writes settings files.
 
 ## Build it
 
