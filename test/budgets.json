@@ -1,0 +1,13 @@
+{
+  "exeKB": 80,
+  "startupMs": 1000,
+  "memoryMB": 40,
+  "gdiObjects": 80,
+  "userObjects": 80,
+  "handles": 700,
+  "threads": 25,
+  "idleCpuPercent": 0.1,
+  "clickingCpuPercent": 2,
+  "minimisedClicksPerSec": 950,
+  "memoryAfterClickingMB": 40
+}

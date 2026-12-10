@@ -8,3 +8,6 @@ app.ico
 publish/
 # Name/icon brainstorm page (published as a Claude artifact)
 branding/
+# Test builds and the last Sandbox run's screenshots
+test/out/
+test/sandbox/results/

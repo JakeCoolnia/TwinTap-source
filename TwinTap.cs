@@ -3,6 +3,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -33,7 +34,7 @@ namespace AutoClicker
 #if UPDATE_TEST
         public const string Version = "0.9.0";       // test builds pretend to be old so they find an "update"
 #else
-        public const string Version = "1.0.0";       // bump this for every release; tag the GitHub release "v1.0.0" etc.
+        public const string Version = "1.0.1";       // bump this for every release; tag the GitHub release "v1.0.0" etc.
 #endif
         public const string Publisher = "JC Labs";
         // GitHub repo that hosts releases, as "owner/repo". Leave empty to turn update checks off.
@@ -55,6 +56,15 @@ namespace AutoClicker
                 }
             }
             Updater.CleanupOldFiles();
+
+            // Never leave a crash dialog up while clicks keep firing: stop first, then explain.
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += (s, e) =>
+            {
+                Clicker.StopAll();
+                MessageBox.Show("Something went wrong, so clicking was stopped.\n\n" + e.Exception.Message, AppInfo.Name,
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            };
 
             try { Native.SetProcessDPIAware(); } catch { }
             using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) Theme.Scale = g.DpiX / 96f;
@@ -85,14 +95,33 @@ namespace AutoClicker
 #endif
         public static Version Current { get { return ParseVersion(AppInfo.Version); } }
 
-        static string ExePath { get { return Application.ExecutablePath; } }
+        // Tests point these at a temp folder and a fake process starter.
+        internal static string ExePathOverride = null;
+        internal static Action<string, string> StartProcess = (file, args) => Process.Start(file, args);
+        internal static int TimeoutMs = 20000;
+
+        static string ExePath { get { return ExePathOverride ?? Application.ExecutablePath; } }
         static string NewPath { get { return ExePath + ".new"; } }
         static string OldPath { get { return ExePath + ".old"; } }
+
+        // WebClient has no timeout of its own (it waits 100 s, then forever while reading), so a stuck
+        // connection would leave "checking…" up for minutes.
+        sealed class TimedWebClient : WebClient
+        {
+            protected override WebRequest GetWebRequest(Uri address)
+            {
+                WebRequest r = base.GetWebRequest(address);
+                r.Timeout = TimeoutMs;
+                HttpWebRequest h = r as HttpWebRequest;
+                if (h != null) h.ReadWriteTimeout = TimeoutMs;
+                return r;
+            }
+        }
 
         static WebClient Client()
         {
             ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; // TLS 1.2
-            WebClient wc = new WebClient();
+            WebClient wc = new TimedWebClient();
             wc.Headers[HttpRequestHeader.UserAgent] = "TwinTap-Updater";
             return wc;
         }
@@ -132,17 +161,19 @@ namespace AutoClicker
                 {
                     Dictionary<string, object> a = o as Dictionary<string, object>;
                     if (a == null) continue;
-                    string name = (a["name"] as string) ?? "";
-                    string url = a["browser_download_url"] as string;
+                    string name = (a.ContainsKey("name") ? a["name"] as string : null) ?? "";
+                    string url = a.ContainsKey("browser_download_url") ? a["browser_download_url"] as string : null;
+                    if (url == null) continue;
                     if (info.ExeUrl == null && name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) info.ExeUrl = url;
                     else if (name.EndsWith(".exe.sha256", StringComparison.OrdinalIgnoreCase)) info.ShaUrl = url;
                 }
             }
-            return info.ExeUrl == null ? null : info;
+            // No checksum, no update: every release publishes "<name>.exe.sha256" next to the exe.
+            return info.ExeUrl == null || info.ShaUrl == null ? null : info;
         }
 
         // Downloads on a background thread. progress(0-100) and done(error or null) are raised on the UI thread.
-        public static void Download(UpdateInfo info, Control ui, Action<int> progress, Action<string> done)
+        public static void Download(UpdateInfo info, ISynchronizeInvoke ui, Action<int> progress, Action<string> done)
         {
             Thread t = new Thread(delegate ()
             {
@@ -152,17 +183,16 @@ namespace AutoClicker
                     if (File.Exists(NewPath)) File.Delete(NewPath);
                     using (WebClient wc = Client())
                     {
-                        string expected = null;
-                        if (info.ShaUrl != null)
-                        {
-                            string sha = wc.DownloadString(info.ShaUrl).Trim();
-                            expected = sha.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[0].ToLowerInvariant();
-                            wc.Headers[HttpRequestHeader.UserAgent] = "TwinTap-Updater";
-                        }
+                        if (info.ShaUrl == null) throw new Exception("This release has no checksum, so it can't be checked.");
+                        string sha = wc.DownloadString(info.ShaUrl).Trim();
+                        string[] parts = sha.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                        string expected = parts.Length > 0 ? parts[0].ToLowerInvariant() : "";
+                        if (expected.Length != 64) throw new Exception("The release's checksum file isn't valid.");
+                        wc.Headers[HttpRequestHeader.UserAgent] = "TwinTap-Updater";
                         int last = -1;
                         wc.DownloadProgressChanged += (s, e) =>
                         {
-                            if (e.ProgressPercentage != last) { last = e.ProgressPercentage; int p = last; try { ui.BeginInvoke(progress, p); } catch { } }
+                            if (e.ProgressPercentage != last) { last = e.ProgressPercentage; int p = last; try { ui.BeginInvoke(progress, new object[] { p }); } catch { } }
                         };
                         // DownloadFileAsync + wait gives progress events; DownloadFile alone doesn't.
                         ManualResetEvent fin = new ManualResetEvent(false);
@@ -170,18 +200,21 @@ namespace AutoClicker
                         wc.DownloadFileCompleted += (s, e) => { dlErr = e.Error; fin.Set(); };
                         wc.DownloadFileAsync(new Uri(info.ExeUrl), NewPath);
                         fin.WaitOne();
-                        if (dlErr != null) throw dlErr;
+                        if (dlErr != null)
+                        {
+                            // A folder the app can't write to shows up wrapped inside a WebException.
+                            for (Exception x = dlErr; x != null; x = x.InnerException)
+                                if (x is UnauthorizedAccessException) throw x;
+                            throw dlErr;
+                        }
 
                         byte[] head = new byte[2];
                         using (FileStream fs = File.OpenRead(NewPath)) fs.Read(head, 0, 2);
                         if (head[0] != 'M' || head[1] != 'Z') throw new Exception("The downloaded file isn't a valid program.");
-                        if (expected != null)
-                        {
-                            string actual;
-                            using (SHA256 h = SHA256.Create()) using (FileStream fs = File.OpenRead(NewPath))
-                                actual = BitConverter.ToString(h.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
-                            if (actual != expected) throw new Exception("The download didn't match its checksum, so it was discarded.");
-                        }
+                        string actual;
+                        using (SHA256 h = SHA256.Create()) using (FileStream fs = File.OpenRead(NewPath))
+                            actual = BitConverter.ToString(h.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
+                        if (actual != expected) throw new Exception("The download didn't match its checksum, so it was discarded.");
                     }
                 }
                 catch (UnauthorizedAccessException)
@@ -190,7 +223,7 @@ namespace AutoClicker
                 }
                 catch (Exception ex) { error = ex.Message; }
                 if (error != null) { try { File.Delete(NewPath); } catch { } }
-                try { ui.BeginInvoke(done, error); } catch { }
+                try { ui.BeginInvoke(done, new object[] { error }); } catch { }
             });
             t.IsBackground = true;
             t.Start();
@@ -205,7 +238,8 @@ namespace AutoClicker
                 File.Move(ExePath, OldPath);          // Windows allows renaming a running exe
                 try { File.Move(NewPath, ExePath); }
                 catch { File.Move(OldPath, ExePath); throw; }
-                Process.Start(ExePath, "--wait-pid " + Process.GetCurrentProcess().Id);
+                try { StartProcess(ExePath, "--wait-pid " + Process.GetCurrentProcess().Id); }
+                catch { File.Move(ExePath, NewPath); File.Move(OldPath, ExePath); throw; } // couldn't start it: put the old one back
                 return null;
             }
             catch (Exception ex) { return ex.Message; }
@@ -244,12 +278,157 @@ namespace AutoClicker
 
         public const uint LEFTDOWN = 0x02, LEFTUP = 0x04, RIGHTDOWN = 0x08, RIGHTUP = 0x10, MIDDLEDOWN = 0x20, MIDDLEUP = 0x40;
 
-        public static void Click(uint down, uint up)
+        // One SendInput call per click (or per double click), so nothing can slip in between the presses.
+        public static void Click(uint down, uint up, bool dbl)
         {
-            INPUT[] inp = new INPUT[2];
-            inp[0].type = 0; inp[0].mi.dwFlags = down;
-            inp[1].type = 0; inp[1].mi.dwFlags = up;
-            SendInput(2, inp, Marshal.SizeOf(typeof(INPUT)));
+#if DRYRUN
+            return; // test builds never touch the real mouse
+#else
+            INPUT[] inp = new INPUT[dbl ? 4 : 2];
+            for (int i = 0; i < inp.Length; i++) { inp[i].type = 0; inp[i].mi.dwFlags = i % 2 == 0 ? down : up; }
+            SendInput((uint)inp.Length, inp, Marshal.SizeOf(typeof(INPUT)));
+#endif
+        }
+
+        public static void MoveTo(int x, int y)
+        {
+#if !DRYRUN
+            SetCursorPos(x, y);
+#endif
+        }
+
+        [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+        [DllImport("kernel32.dll")] static extern bool SetProcessInformation(IntPtr h, int infoClass, ref POWER_THROTTLING s, int size);
+        [StructLayout(LayoutKind.Sequential)] struct POWER_THROTTLING { public uint Version, ControlMask, StateMask; }
+
+        // Windows 11 slows timers (and may move work to efficiency cores) for programs whose window is
+        // minimised or hidden, which made fast clicking drift while TwinTap was out of sight. While
+        // clicking, opt out of both; afterwards hand the decision back to Windows.
+        public static void KeepTimersAccurate(bool on)
+        {
+            try
+            {
+                POWER_THROTTLING st = new POWER_THROTTLING { Version = 1, ControlMask = on ? 0x5u : 0u, StateMask = 0 };
+                SetProcessInformation(GetCurrentProcess(), 4 /*ProcessPowerThrottling*/, ref st, Marshal.SizeOf(typeof(POWER_THROTTLING)));
+            }
+            catch { } // older Windows: nothing to opt out of
+        }
+    }
+
+    // ===================================================================== click engine
+    class ClickSettings
+    {
+        public long Interval = 100;     // ms between clicks
+        public int Random;              // ± ms of random variation
+        public uint Down = Native.LEFTDOWN, Up = Native.LEFTUP;
+        public bool Double;
+        public long MaxClicks = -1;     // -1: until stopped
+        public bool FixedPos;
+        public int X, Y;
+    }
+
+    // Runs clicks on one background thread. Each run has its own number and only starts once the last has
+    // fully finished, so pressing the hotkey twice quickly can never leave two loops running or let an old
+    // run's ending stop a new one.
+    class Clicker
+    {
+        class Run { public long Id, Count; }
+        readonly ManualResetEvent stop = new ManualResetEvent(false);
+        readonly AutoResetEvent work = new AutoResetEvent(false);
+        Thread worker;
+        ClickSettings pending;
+
+        static readonly List<Clicker> all = new List<Clicker>();
+        readonly object gate = new object();
+        Run current;
+        long nextId;
+
+        public Action<int, int> MoveTo = Native.MoveTo;
+        public Action<uint, uint, bool> Click = Native.Click;
+        public Action<bool> Throttle = Native.KeepTimersAccurate;
+        public event Action<long> Progress;            // count, about every 50 ms (worker thread)
+        public event Action<long, long> Stopped;       // run id, final count, once per run (worker thread)
+
+        public Clicker() { lock (all) all.Add(this); }
+
+        public bool Running { get { lock (gate) return current != null; } }
+        public long CurrentRunId { get { lock (gate) return current != null ? current.Id : -1; } }
+        public long Count { get { Run r; lock (gate) r = current; return r == null ? 0 : Interlocked.Read(ref r.Count); } }
+
+        // Returns the new run's id, or -1 if a run is still going (or still finishing).
+        public long Start(ClickSettings s)
+        {
+            lock (gate)
+            {
+                if (current != null) return -1;
+                Run r = new Run { Id = ++nextId };
+                current = r; pending = s;
+                stop.Reset();   // safe: with no current run the worker isn't waiting on it
+                if (worker == null)
+                {
+                    worker = new Thread(WorkerLoop);
+                    worker.IsBackground = true;
+                    worker.Priority = ThreadPriority.AboveNormal;
+                    worker.Start();
+                }
+                work.Set();
+                return r.Id;
+            }
+        }
+
+        public void Stop() { lock (gate) { if (current != null) stop.Set(); } }
+
+        // One long-lived thread runs every click run. Making a thread per run left a few handles behind
+        // each time until the garbage collector got round to them.
+        void WorkerLoop()
+        {
+            while (true)
+            {
+                work.WaitOne();
+                Run r; ClickSettings s;
+                lock (gate) { r = current; s = pending; }
+                if (r != null) Loop(r, s);
+            }
+        }
+
+        public static void StopAll() { lock (all) foreach (Clicker c in all) c.Stop(); }
+
+        void Loop(Run r, ClickSettings s)
+        {
+            long minDelay = Math.Max(1, s.Interval - s.Random);
+            // The 1 ms timer costs battery, so only ask for it when clicks are less than a second apart.
+            bool fine = minDelay < 1000;
+            if (fine) Native.timeBeginPeriod(1);
+            Throttle(true);
+            Random rng = new Random();
+            Stopwatch sw = Stopwatch.StartNew();
+            long lastReport = 0, next = 0;
+            try
+            {
+                while (true)
+                {
+                    if (s.FixedPos) MoveTo(s.X, s.Y);
+                    Click(s.Down, s.Up, s.Double);
+                    long c = Interlocked.Increment(ref r.Count);
+
+                    if (sw.ElapsedMilliseconds - lastReport >= 50) { lastReport = sw.ElapsedMilliseconds; if (Progress != null) Progress(c); }
+                    if (s.MaxClicks > 0 && c >= s.MaxClicks) break;
+
+                    long delay = s.Interval;
+                    if (s.Random > 0) delay = Math.Max(1, s.Interval + rng.Next(-s.Random, s.Random + 1));
+                    next += delay;
+                    long wait = next - sw.ElapsedMilliseconds;
+                    if (wait < 0) { next = sw.ElapsedMilliseconds; wait = 0; } // fell behind: carry on, don't burst to catch up
+                    if (stop.WaitOne((int)Math.Min(wait, int.MaxValue))) break;
+                }
+            }
+            finally
+            {
+                if (fine) Native.timeEndPeriod(1);
+                Throttle(false);
+                lock (gate) { if (current == r) current = null; }
+                if (Stopped != null) Stopped(r.Id, Interlocked.Read(ref r.Count));
+            }
         }
     }
 
@@ -329,6 +508,13 @@ namespace AutoClicker
             return c.Parent != null ? c.Parent.BackColor : Bg;
         }
 
+        // Keyboard focus ring (only after keyboard use, like Windows' own controls).
+        public static void DrawFocus(Graphics g, RectangleF r, float rad)
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath p = Round(r, rad)) using (Pen pen = new Pen(Color.White, Math.Max(2f, 2f * Scale))) g.DrawPath(pen, p);
+        }
+
         public static void DrawCentered(Graphics g, string text, Font f, Rectangle r, Color c)
         {
             TextRenderer.DrawText(g, text, f, r, c, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
@@ -351,7 +537,12 @@ namespace AutoClicker
     {
         public string Header;
         List<KeyValuePair<string, Point>> captions = new List<KeyValuePair<string, Point>>();
-        public Card(string header) { Header = header; BackColor = Theme.Bg; }
+        public Card(string header)
+        {
+            Header = header; BackColor = Theme.Bg;
+            SetStyle(ControlStyles.Selectable, false); TabStop = false;
+            AccessibleRole = AccessibleRole.Grouping; AccessibleName = header;
+        }
         public void AddCaption(string text, int x, int y) { captions.Add(new KeyValuePair<string, Point>(text, new Point(Theme.S(x), Theme.S(y)))); }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -377,7 +568,27 @@ namespace AutoClicker
         {
             Text = text; Fill = fill; HoverFill = hoverFill; DownFill = downFill;
             Cursor = Cursors.Hand;
+            AccessibleRole = AccessibleRole.PushButton;
         }
+        public void PerformClick() { if (Enabled && Visible) OnClick(EventArgs.Empty); }
+        protected override AccessibleObject CreateAccessibilityInstance() { return new Acc(this); }
+        class Acc : ControlAccessibleObject
+        {
+            RoundButton b;
+            public Acc(RoundButton b) : base(b) { this.b = b; }
+            public override string Name { get { return b.AccessibleName ?? b.Text; } set { } }
+            public override AccessibleRole Role { get { return AccessibleRole.PushButton; } }
+            public override string DefaultAction { get { return "Press"; } }
+            public override void DoDefaultAction() { b.PerformClick(); }
+        }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter) { PerformClick(); e.Handled = e.SuppressKeyPress = true; return; }
+            base.OnKeyDown(e);
+        }
+        protected override bool IsInputKey(Keys k) { return k == Keys.Enter || base.IsInputKey(k); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
         protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { hover = false; down = false; Invalidate(); base.OnMouseLeave(e); }
         protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { down = true; Invalidate(); } base.OnMouseDown(e); }
@@ -394,6 +605,7 @@ namespace AutoClicker
             Theme.FillRound(g, new RectangleF(0, 0, Width - 1, Height - 1), Theme.S(Radius), c);
             Color tc = Enabled ? Color.White : Theme.Mix(Color.White, surface, 0.55f);
             Theme.DrawCentered(g, Text, TextFont, ClientRectangle, tc);
+            if (Focused && ShowFocusCues) Theme.DrawFocus(g, new RectangleF(1, 1, Width - 3, Height - 3), Theme.S(Radius));
         }
     }
 
@@ -403,12 +615,45 @@ namespace AutoClicker
         int sel, hover = -1;
         public event EventHandler SelectedChanged;
 
-        public Segmented(params string[] items) { this.items = items; Cursor = Cursors.Hand; }
+        public Segmented(params string[] items) { this.items = items; Cursor = Cursors.Hand; AccessibleRole = AccessibleRole.List; }
+        public string SelectedText { get { return items[sel]; } }
+        protected override AccessibleObject CreateAccessibilityInstance() { return new Acc(this); }
+        class Acc : ControlAccessibleObject
+        {
+            Segmented s;
+            public Acc(Segmented s) : base(s) { this.s = s; }
+            public override AccessibleRole Role { get { return AccessibleRole.List; } }
+            public override string Value { get { return s.SelectedText; } set { int i = Array.IndexOf(s.items, value); if (i >= 0 && s.Enabled) s.SelectedIndex = i; } }
+            public override string Description { get { return "Options: " + string.Join(", ", s.items) + ". Use the arrow keys to choose."; } }
+        }
+        protected override bool IsInputKey(Keys k)
+        {
+            Keys key = k & Keys.KeyCode;
+            return key == Keys.Left || key == Keys.Right || key == Keys.Up || key == Keys.Down || base.IsInputKey(k);
+        }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            int n = -1;
+            if (e.KeyCode == Keys.Left || e.KeyCode == Keys.Up) n = Math.Max(0, sel - 1);
+            else if (e.KeyCode == Keys.Right || e.KeyCode == Keys.Down) n = Math.Min(items.Length - 1, sel + 1);
+            else if (e.KeyCode == Keys.Home) n = 0;
+            else if (e.KeyCode == Keys.End) n = items.Length - 1;
+            if (n >= 0) { if (Enabled) SelectedIndex = n; e.Handled = true; return; }
+            base.OnKeyDown(e);
+        }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
 
         public int SelectedIndex
         {
             get { return sel; }
-            set { if (sel != value) { sel = value; Invalidate(); if (SelectedChanged != null) SelectedChanged(this, EventArgs.Empty); } }
+            set
+            {
+                if (sel == value) return;
+                sel = value; Invalidate();
+                AccessibilityNotifyClients(AccessibleEvents.ValueChange, -1);
+                if (SelectedChanged != null) SelectedChanged(this, EventArgs.Empty);
+            }
         }
 
         Rectangle SegRect(int i)
@@ -450,6 +695,7 @@ namespace AutoClicker
                 }
                 Theme.DrawCentered(g, items[i], Theme.ButtonFont, r, tc);
             }
+            if (Focused && ShowFocusCues) Theme.DrawFocus(g, new RectangleF(1, 1, Width - 3, Height - 3), Theme.S(8));
         }
     }
 
@@ -465,6 +711,7 @@ namespace AutoClicker
             this.min = min; this.max = max; val = value; Prefix = prefix;
             Cursor = Cursors.IBeam;
             tb = new TextBox { BorderStyle = BorderStyle.None, BackColor = Theme.Input, ForeColor = Theme.Text, Font = Theme.Body, Text = value.ToString() };
+            SetStyle(ControlStyles.Selectable, false); // Tab goes straight to the text box inside
             tb.KeyPress += (s, e) =>
             {
                 if (!char.IsControl(e.KeyChar) && !char.IsDigit(e.KeyChar) && !(e.KeyChar == '-' && this.min < 0)) e.Handled = true;
@@ -480,6 +727,10 @@ namespace AutoClicker
             tb.LostFocus += (s, e) => { focused = false; Commit(); Invalidate(); };
             Controls.Add(tb);
         }
+
+        // Screen readers read the inner text box, so it carries the caption ("Milliseconds", "X", ...).
+        public void SetName(string name) { AccessibleName = name; tb.AccessibleName = name; }
+        internal TextBox Box { get { return tb; } }
 
         public bool Locked
         {
@@ -541,7 +792,8 @@ namespace AutoClicker
     class StatusPill : Smooth
     {
         public Color Dot = Theme.Muted;
-        public void Set(string text, Color dot) { Text = text; Dot = dot; Invalidate(); }
+        public StatusPill() { SetStyle(ControlStyles.Selectable, false); TabStop = false; AccessibleRole = AccessibleRole.StatusBar; }
+        public void Set(string text, Color dot) { Text = text; Dot = dot; Invalidate(); AccessibilityNotifyClients(AccessibleEvents.NameChange, -1); }
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
@@ -562,10 +814,50 @@ namespace AutoClicker
         string badge;
         public string VersionText = "v" + AppInfo.Version;
         public event EventHandler BadgeClick, VersionClick;
-        public TitleBar(Form f) { form = f; BackColor = Theme.Title; Text = f.Text; }
+        int focusPart = 4; // which part the keyboard is on: 4 version, 3 update badge, 1 minimise, 2 close
+        public TitleBar(Form f)
+        {
+            form = f; BackColor = Theme.Title; Text = f.Text;
+            AccessibleRole = AccessibleRole.TitleBar;
+        }
+        int[] Parts { get { return string.IsNullOrEmpty(badge) ? new[] { 4, 1, 2 } : new[] { 4, 3, 1, 2 }; } }
+        string PartName(int p)
+        {
+            switch (p) { case 4: return VersionText + ", check for updates"; case 3: return badge; case 1: return "Minimise"; default: return "Close"; }
+        }
+        protected override AccessibleObject CreateAccessibilityInstance() { return new Acc(this); }
+        class Acc : ControlAccessibleObject
+        {
+            TitleBar t;
+            public Acc(TitleBar t) : base(t) { this.t = t; }
+            public override string Name { get { return t.Focused ? t.PartName(t.focusPart) : t.Text; } set { } }
+            public override AccessibleRole Role { get { return t.Focused ? AccessibleRole.PushButton : AccessibleRole.TitleBar; } }
+            public override string Description { get { return "Left and right arrows: version, update, minimise, close. Enter to press."; } }
+            public override void DoDefaultAction() { t.Activate(t.focusPart); }
+        }
+        protected override bool IsInputKey(Keys k) { Keys key = k & Keys.KeyCode; return key == Keys.Left || key == Keys.Right || key == Keys.Enter || base.IsInputKey(k); }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            int[] parts = Parts; int i = Math.Max(0, Array.IndexOf(parts, focusPart));
+            if (e.KeyCode == Keys.Right) { focusPart = parts[(i + 1) % parts.Length]; Changed(); e.Handled = true; return; }
+            if (e.KeyCode == Keys.Left) { focusPart = parts[(i + parts.Length - 1) % parts.Length]; Changed(); e.Handled = true; return; }
+            if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space) { Activate(focusPart); e.Handled = e.SuppressKeyPress = true; return; }
+            base.OnKeyDown(e);
+        }
+        void Changed() { Invalidate(); AccessibilityNotifyClients(AccessibleEvents.NameChange, -1); }
+        protected override void OnGotFocus(EventArgs e) { if (Array.IndexOf(Parts, focusPart) < 0) focusPart = 4; Changed(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+        void Activate(int part)
+        {
+            if (part == 2) form.Close();
+            else if (part == 1) { hover = 0; form.WindowState = FormWindowState.Minimized; }
+            else if (part == 3 && BadgeClick != null) BadgeClick(this, EventArgs.Empty);
+            else if (part == 4 && VersionClick != null) VersionClick(this, EventArgs.Empty);
+        }
+        Rectangle PartRect(int p) { return p == 4 ? VersionRect : p == 3 ? BadgeRect : p == 1 ? MinRect : CloseRect; }
 
         // Text shown in the blurple pill (e.g. "Update to v1.1.0"); null hides it.
-        public string Badge { get { return badge; } set { badge = value; Invalidate(); } }
+        public string Badge { get { return badge; } set { badge = value; if (focusPart == 3 && string.IsNullOrEmpty(value)) focusPart = 4; Invalidate(); } }
 
         Rectangle MinRect { get { return new Rectangle(Width - Theme.S(92), 0, Theme.S(46), Height); } }
         Rectangle CloseRect { get { return new Rectangle(Width - Theme.S(46), 0, Theme.S(46), Height); } }
@@ -608,6 +900,7 @@ namespace AutoClicker
         {
             if (e.Button == MouseButtons.Left && HitTest(e.Location) == 0)
             {
+                // (dragging the window)
                 Native.ReleaseCapture();
                 Native.SendMessage(form.Handle, 0xA1 /*WM_NCLBUTTONDOWN*/, (IntPtr)2 /*HTCAPTION*/, IntPtr.Zero);
             }
@@ -618,10 +911,7 @@ namespace AutoClicker
             if (e.Button == MouseButtons.Left)
             {
                 int h = HitTest(e.Location);
-                if (h == 2) form.Close();
-                else if (h == 1) { hover = 0; form.WindowState = FormWindowState.Minimized; }
-                else if (h == 3 && BadgeClick != null) BadgeClick(this, EventArgs.Empty);
-                else if (h == 4 && VersionClick != null) VersionClick(this, EventArgs.Empty);
+                if (h != 0) Activate(h);
             }
             base.OnMouseUp(e);
         }
@@ -666,6 +956,11 @@ namespace AutoClicker
                 g.DrawLine(p, cx - s, cy - s, cx + s, cy + s);
                 g.DrawLine(p, cx - s, cy + s, cx + s, cy - s);
             }
+            if (Focused && ShowFocusCues)
+            {
+                Rectangle fr = PartRect(focusPart); fr.Inflate(-Theme.S(2), -Theme.S(4));
+                Theme.DrawFocus(g, fr, Theme.S(4));
+            }
         }
     }
 
@@ -688,7 +983,33 @@ namespace AutoClicker
             DoubleBuffered = true;
             MouseDown += delegate { picked = Control.MousePosition; DialogResult = DialogResult.OK; };
             KeyDown += delegate (object s, KeyEventArgs e) { if (e.KeyCode == Keys.Escape) DialogResult = DialogResult.Cancel; };
-            MouseMove += delegate { Invalidate(); };
+            MouseMove += delegate (object s, MouseEventArgs e) { InvalidateAround(last); last = e.Location; InvalidateAround(last); };
+            AccessibleName = "Click to set position. Escape cancels.";
+        }
+
+        // The overlay covers every screen, so repainting all of it on each mouse move was costly on big
+        // or several monitors. Only the crosshair lines and the label box near the pointer change.
+        Point last = new Point(-10000, -10000);
+        void InvalidateAround(Point c)
+        {
+            if (c.X < -1000) return;
+            int w = Theme.S(2) + 1;
+            Invalidate(new Rectangle(0, c.Y - w, ClientSize.Width, w * 2 + 1));
+            Invalidate(new Rectangle(c.X - w, 0, w * 2 + 1, ClientSize.Height));
+            Rectangle lr = LabelRect(c, PointToScreen(c)); lr.Inflate(2, 2);
+            Invalidate(lr);
+        }
+        static string Line2(Point p) { return "X " + p.X + "   Y " + p.Y + "   ·   Esc to cancel"; }
+        Rectangle LabelRect(Point c, Point screen)
+        {
+            Size s1 = TextRenderer.MeasureText("Click to set position", Theme.BigButtonFont);
+            // Measured with wide digits so the box never ends up narrower than the text drawn later.
+            Size s2 = TextRenderer.MeasureText(Line2(new Point(-88888, -88888)), Theme.Body);
+            int pad = Theme.S(14), w = Math.Max(s1.Width, s2.Width) + pad * 2, h = s1.Height + s2.Height + pad * 2;
+            int x = c.X + Theme.S(18), y = c.Y + Theme.S(18);
+            if (x + w > ClientSize.Width) x = c.X - w - Theme.S(18);
+            if (y + h > ClientSize.Height) y = c.Y - h - Theme.S(18);
+            return new Rectangle(x, y, w, h);
         }
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -700,13 +1021,11 @@ namespace AutoClicker
                 g.DrawLine(pen, 0, c.Y, ClientSize.Width, c.Y);
                 g.DrawLine(pen, c.X, 0, c.X, ClientSize.Height);
             }
-            string line1 = "Click to set position", line2 = "X " + p.X + "   Y " + p.Y + "   ·   Esc to cancel";
-            Size s1 = TextRenderer.MeasureText(line1, Theme.BigButtonFont), s2 = TextRenderer.MeasureText(line2, Theme.Body);
-            int pad = Theme.S(14), w = Math.Max(s1.Width, s2.Width) + pad * 2, h = s1.Height + s2.Height + pad * 2;
-            int x = c.X + Theme.S(18), y = c.Y + Theme.S(18);
-            if (x + w > ClientSize.Width) x = c.X - w - Theme.S(18);
-            if (y + h > ClientSize.Height) y = c.Y - h - Theme.S(18);
-            Theme.FillRound(g, new RectangleF(x, y, w, h), Theme.S(10), Theme.Card);
+            string line1 = "Click to set position", line2 = Line2(p);
+            Size s1 = TextRenderer.MeasureText(line1, Theme.BigButtonFont);
+            Rectangle lr = LabelRect(c, p);
+            int pad = Theme.S(14), x = lr.X, y = lr.Y;
+            Theme.FillRound(g, lr, Theme.S(10), Theme.Card);
             TextRenderer.DrawText(g, line1, Theme.BigButtonFont, new Point(x + pad, y + pad), Color.White);
             TextRenderer.DrawText(g, line2, Theme.Body, new Point(x + pad, y + pad + s1.Height), Theme.Muted);
         }
@@ -724,10 +1043,9 @@ namespace AutoClicker
         StatusPill status;
         bool useRegion;
 
-        volatile bool running;
-        Thread worker;
-        ManualResetEvent stopEvent = new ManualResetEvent(false);
-        long clickCount;
+        readonly Clicker clicker = new Clicker();
+        long runId = -1;   // the run the window is showing; endings of older runs are ignored
+        bool running { get { return runId >= 0; } }
         Keys currentHotkey = Keys.F6;
         bool capturingHotkey;
         TitleBar title;
@@ -762,6 +1080,9 @@ namespace AutoClicker
             title = new TitleBar(this);
             Place(this, title, 0, 0, 480, 36);
             title.BadgeClick += delegate { InstallUpdate(); };
+            title.TabIndex = 100; // after the main controls
+            clicker.Progress += c => { long id = clicker.CurrentRunId; try { BeginInvoke((MethodInvoker)delegate { if (id == runId) status.Set("Running  ·  " + c.ToString("N0") + " clicks", Theme.Green); }); } catch { } };
+            clicker.Stopped += (id, c) => { try { BeginInvoke((MethodInvoker)delegate { OnStopped(id, c); }); } catch { } };
             title.VersionClick += delegate { CheckForUpdates(true); };
 
             // ---- Interval
@@ -776,6 +1097,7 @@ namespace AutoClicker
                 int x = 16 + i * 87;
                 cInterval.AddCaption(caps[i], x, 34);
                 ins[i] = new NumInput(0, maxes[i], defs[i], null);
+                ins[i].SetName(caps[i]);
                 Place(cInterval, ins[i], x, 54, 76, 32);
             }
             inH = ins[0]; inM = ins[1]; inS = ins[2]; inMs = ins[3]; inRand = ins[4];
@@ -785,8 +1107,8 @@ namespace AutoClicker
             Place(this, cOpt, 12, 160, 456, 100);
             cOpt.AddCaption("Mouse button", 16, 34);
             cOpt.AddCaption("Click type", 280, 34);
-            segButton = new Segmented("Left", "Right", "Middle");
-            segType = new Segmented("Single", "Double");
+            segButton = new Segmented("Left", "Right", "Middle") { AccessibleName = "Mouse button" };
+            segType = new Segmented("Single", "Double") { AccessibleName = "Click type" };
             Place(cOpt, segButton, 16, 54, 250, 34);
             Place(cOpt, segType, 280, 54, 160, 34);
 
@@ -795,8 +1117,9 @@ namespace AutoClicker
             Place(this, cRep, 12, 272, 456, 100);
             cRep.AddCaption("Mode", 16, 34);
             cRep.AddCaption("Number of clicks", 280, 34);
-            segRepeat = new Segmented("Until stopped", "Fixed count");
+            segRepeat = new Segmented("Until stopped", "Fixed count") { AccessibleName = "Repeat" };
             inTimes = new NumInput(1, 100000000, 100, null);
+            inTimes.SetName("Number of clicks");
             Place(cRep, segRepeat, 16, 54, 250, 34);
             Place(cRep, inTimes, 280, 54, 160, 34);
             segRepeat.SelectedChanged += delegate { UpdateRepeatLock(); };
@@ -806,10 +1129,11 @@ namespace AutoClicker
             Place(this, cPos, 12, 384, 456, 100);
             cPos.AddCaption("Click at", 16, 34);
             cPos.AddCaption("Fixed spot", 196, 34);
-            segPos = new Segmented("Cursor", "Fixed spot");
-            btnPick = new RoundButton("Pick", Theme.Grey, Theme.GreyHover, Theme.GreyDown);
+            segPos = new Segmented("Cursor", "Fixed spot") { AccessibleName = "Click at" };
+            btnPick = new RoundButton("Pick", Theme.Grey, Theme.GreyHover, Theme.GreyDown) { AccessibleName = "Pick a fixed spot on screen" };
             inX = new NumInput(-100000, 100000, 0, "X");
             inY = new NumInput(-100000, 100000, 0, "Y");
+            inX.SetName("Fixed spot X"); inY.SetName("Fixed spot Y");
             Place(cPos, segPos, 16, 54, 170, 34);
             Place(cPos, btnPick, 196, 54, 100, 34);
             Place(cPos, inX, 306, 54, 64, 34);
@@ -825,10 +1149,10 @@ namespace AutoClicker
             btnStop.Click += delegate { StopClicking(); };
 
             // ---- Footer
-            Card cFoot = new Card(null);
+            Card cFoot = new Card(null) { AccessibleName = "Hotkey and status" };
             Place(this, cFoot, 12, 552, 456, 48);
             cFoot.AddCaption("Start / stop hotkey", 16, 15);
-            btnHotkey = new RoundButton("F6", Theme.Grey, Theme.GreyHover, Theme.GreyDown);
+            btnHotkey = new RoundButton("F6", Theme.Grey, Theme.GreyHover, Theme.GreyDown) { AccessibleName = "Change start / stop hotkey" };
             status = new StatusPill();
             Place(cFoot, btnHotkey, 136, 8, 90, 32);
             Place(cFoot, status, 236, 8, 204, 32);
@@ -937,11 +1261,13 @@ namespace AutoClicker
         void ApplyRegion()
         {
             if (!useRegion || Width == 0) return;
+            Region old = Region;
             using (GraphicsPath p = Theme.Round(new RectangleF(0, 0, Width, Height), S(10))) Region = new Region(p);
+            if (old != null) old.Dispose();
         }
 
         // ---------------------------------------------------------- hotkey
-        static string KeyName(Keys k)
+        internal static string KeyName(Keys k)
         {
             string s = k.ToString();
             if (s.Length == 2 && s[0] == 'D' && char.IsDigit(s[1])) return s.Substring(1);
@@ -957,7 +1283,7 @@ namespace AutoClicker
         bool RegisterCurrentHotkey(bool warn)
         {
             bool ok = Native.RegisterHotKey(Handle, HOTKEY_ID, 0x4000 /*MOD_NOREPEAT*/, (uint)currentHotkey);
-            if (!ok && warn) MessageBox.Show(this, "Couldn't register hotkey " + KeyName(currentHotkey) + " - another program may be using it.", "Auto Clicker");
+            if (!ok && warn) MessageBox.Show(this, "Couldn't use " + KeyName(currentHotkey) + " as the hotkey: another program may be using it. Click the hotkey button to choose a different key.", AppInfo.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return ok;
         }
         void BeginHotkeyCapture()
@@ -978,7 +1304,7 @@ namespace AutoClicker
             currentHotkey = key;
             if (!RegisterCurrentHotkey(false))
             {
-                MessageBox.Show(this, "Couldn't use " + KeyName(key) + " as a hotkey - another program may be using it.", "Auto Clicker");
+                MessageBox.Show(this, "Couldn't use " + KeyName(key) + " as the hotkey: another program may be using it.", AppInfo.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 currentHotkey = old;
                 RegisterCurrentHotkey(true);
             }
@@ -1049,87 +1375,43 @@ namespace AutoClicker
             UpdateRepeatLock();
         }
 
-        void StartClicking()
+        ClickSettings ReadSettings()
         {
-            if (running || capturingHotkey) return;
-            long interval = inH.Value * 3600000L + inM.Value * 60000L + inS.Value * 1000L + inMs.Value;
-            if (interval < 1) interval = 1;
-            int rand = (int)inRand.Value;
-            uint down, up;
+            ClickSettings s = new ClickSettings();
+            s.Interval = Math.Max(1, inH.Value * 3600000L + inM.Value * 60000L + inS.Value * 1000L + inMs.Value);
+            s.Random = (int)inRand.Value;
             switch (segButton.SelectedIndex)
             {
-                case 1: down = Native.RIGHTDOWN; up = Native.RIGHTUP; break;
-                case 2: down = Native.MIDDLEDOWN; up = Native.MIDDLEUP; break;
-                default: down = Native.LEFTDOWN; up = Native.LEFTUP; break;
+                case 1: s.Down = Native.RIGHTDOWN; s.Up = Native.RIGHTUP; break;
+                case 2: s.Down = Native.MIDDLEDOWN; s.Up = Native.MIDDLEUP; break;
+                default: s.Down = Native.LEFTDOWN; s.Up = Native.LEFTUP; break;
             }
-            bool dbl = segType.SelectedIndex == 1;
-            long maxClicks = segRepeat.SelectedIndex == 1 ? inTimes.Value : -1;
-            bool fixedPos = segPos.SelectedIndex == 1;
-            int fx = (int)inX.Value, fy = (int)inY.Value;
+            s.Double = segType.SelectedIndex == 1;
+            s.MaxClicks = segRepeat.SelectedIndex == 1 ? inTimes.Value : -1;
+            s.FixedPos = segPos.SelectedIndex == 1;
+            s.X = (int)inX.Value; s.Y = (int)inY.Value;
+            return s;
+        }
 
-            clickCount = 0;
-            running = true;
-            stopEvent.Reset();
+        void StartClicking()
+        {
+            if (running || capturingHotkey || clicker.Running) return;
+            long id = clicker.Start(ReadSettings());
+            if (id < 0) return;
+            runId = id;
             ActiveControl = null;
             SetInputsEnabled(false);
             status.Set("Running", Theme.Green);
-
-            worker = new Thread(delegate () { ClickLoop(interval, rand, down, up, dbl, maxClicks, fixedPos, fx, fy); });
-            worker.IsBackground = true;
-            worker.Start();
         }
 
-        void ClickLoop(long interval, int rand, uint down, uint up, bool dbl, long maxClicks, bool fixedPos, int fx, int fy)
+        void StopClicking() { clicker.Stop(); }
+
+        void OnStopped(long id, long count)
         {
-            Native.timeBeginPeriod(1);
-            Random rng = new Random();
-            Stopwatch sw = Stopwatch.StartNew();
-            Stopwatch ui = Stopwatch.StartNew();
-            long next = 0;
-            try
-            {
-                while (running)
-                {
-                    if (fixedPos) Native.SetCursorPos(fx, fy);
-                    Native.Click(down, up);
-                    if (dbl) Native.Click(down, up);
-                    clickCount++;
-
-                    if (ui.ElapsedMilliseconds >= 50) { ui.Restart(); ReportCount(); }
-                    if (maxClicks > 0 && clickCount >= maxClicks) break;
-
-                    long delay = interval;
-                    if (rand > 0) delay = Math.Max(1, interval + rng.Next(-rand, rand + 1));
-                    next += delay;
-                    long wait = next - sw.ElapsedMilliseconds;
-                    if (wait < 0) { next = sw.ElapsedMilliseconds; wait = 0; } // fell behind; don't burst to catch up
-                    if (wait > 0 && stopEvent.WaitOne((int)Math.Min(wait, int.MaxValue))) break;
-                }
-            }
-            finally
-            {
-                Native.timeEndPeriod(1);
-                running = false;
-                try { BeginInvoke((MethodInvoker)delegate { OnStopped(); }); } catch { }
-            }
-        }
-
-        void ReportCount()
-        {
-            long c = clickCount;
-            try { BeginInvoke((MethodInvoker)delegate { if (running) status.Set("Running  ·  " + c.ToString("N0") + " clicks", Theme.Green); }); } catch { }
-        }
-
-        void StopClicking()
-        {
-            running = false;
-            stopEvent.Set();
-        }
-
-        void OnStopped()
-        {
+            if (id != runId) return; // an older run finishing after a newer one started
+            runId = -1;
             SetInputsEnabled(true);
-            status.Set("Stopped  ·  " + clickCount.ToString("N0") + " clicks", Theme.Muted);
+            status.Set("Stopped  ·  " + count.ToString("N0") + " clicks", Theme.Muted);
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
