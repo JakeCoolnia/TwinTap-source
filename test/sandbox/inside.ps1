@@ -203,43 +203,72 @@ $rel = '{"tag_name":"v' + $version + '","assets":[{"name":"TwinTap.exe","browser
 [MiniServer]::Files['/dl/TwinTap.exe.sha256'] = [Text.Encoding]::ASCII.GetBytes("$sha  TwinTap.exe")
 $env:AC_TEST_API = "$base/latest"
 
-# 6a. a tampered download is refused and the old version keeps working
-[MiniServer]::Files['/dl/TwinTap.exe.sha256'] = [Text.Encoding]::ASCII.GetBytes(('0' * 64) + '  TwinTap.exe')
-$p = Start-TT "$old\TwinTap.exe"; Start-Sleep 6
-$d = Dialogs $p; $msg = ($d | ForEach-Object { Dialog-Text $_ }) -join ' '
-Check 'Update: a download that fails its checksum is refused' ($msg -match 'checksum' -and (Get-Item "$old\TwinTap.exe").VersionInfo.ProductVersion -like '0.9.0*' -and -not (Test-Path "$old\TwinTap.exe.new")) "$msg"
-Close-Dialogs $p; Stop-TT
+# Updates are silent: a newer release is downloaded and checked in the background, then swapped in when
+# TwinTap closes. The title bar's screen-reader name includes its pill ("TwinTap, Restart to update").
+function TitleName($p) { foreach ($h in [TT]::Children($p.MainWindowHandle)) { if ([TT]::AccRole($h) -eq 1) { return [TT]::AccName($h) } }; return '' }
+function TitleBar($p) { foreach ($h in [TT]::Children($p.MainWindowHandle)) { if ([TT]::AccRole($h) -eq 1) { return $h } }; return [IntPtr]::Zero }
+function Wait-Title($p, $text, $sec = 20) { $t = Get-Date; while (((Get-Date) - $t).TotalSeconds -lt $sec) { if ((TitleName $p) -like "*$text*") { return $true }; Start-Sleep -Milliseconds 250 }; return $false }
+function Close-TT($p) { [void][TT]::PostMessage($p.MainWindowHandle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero); [void]$p.WaitForExit(10000); Start-Sleep 1 }
+function Fresh($name) { $d = "$env:USERPROFILE\Desktop\$name"; New-Item -ItemType Directory -Force $d | Out-Null; Copy-Item "$in\TwinTap-0.9.0.exe" "$d\TwinTap.exe" -Force; Unblock-File "$d\TwinTap.exe"; return $d }
+function Ver($path) { (Get-Item $path).VersionInfo.ProductVersion }
 
-# 6b. a read-only folder gets a plain-English explanation
-$ro = "$env:USERPROFILE\Desktop\ReadOnly"; New-Item -ItemType Directory -Force $ro | Out-Null
-Copy-Item "$in\TwinTap-0.9.0.exe" "$ro\TwinTap.exe"; Unblock-File "$ro\TwinTap.exe"
+# 6a. a tampered download is refused quietly; the old version stays, and the pill offers to try again
+[MiniServer]::Files['/dl/TwinTap.exe.sha256'] = [Text.Encoding]::ASCII.GetBytes(('0' * 64) + '  TwinTap.exe')
+$d = Fresh 'Tampered'; $p = Start-TT "$d\TwinTap.exe"
+$pill = Wait-Title $p 'Update to v'
+$dl = Dialogs $p
+Check 'Silent update: a download that fails its checksum is refused, without a pop-up' ($pill -and $dl.Count -eq 0 -and -not (Test-Path "$d\TwinTap.exe.new")) "title '$(TitleName $p)', $($dl.Count) pop-ups"
+Close-TT $p
+Check 'Silent update: after a refused download, closing leaves the old version' ((Ver "$d\TwinTap.exe") -like '0.9.0*' -and @(Get-ChildItem $d).Count -eq 1) "v$(Ver "$d\TwinTap.exe"); $(@(Get-ChildItem $d | ForEach-Object Name) -join ', ')"
+[MiniServer]::Files['/dl/TwinTap.exe.sha256'] = [Text.Encoding]::ASCII.GetBytes("$sha  TwinTap.exe")
+
+# 6b. a read-only folder: quiet at first; clicking the pill explains what to do
+$ro = Fresh 'ReadOnly'
 $acl = Get-Acl $ro; $everyone = New-Object Security.Principal.SecurityIdentifier 'S-1-1-0'
 $deny = New-Object Security.AccessControl.FileSystemAccessRule $everyone, 'Write, Delete, DeleteSubdirectoriesAndFiles', 'ContainerInherit, ObjectInherit', 'None', 'Deny'
 $acl.AddAccessRule($deny); Set-Acl $ro $acl
-[MiniServer]::Files['/dl/TwinTap.exe.sha256'] = [Text.Encoding]::ASCII.GetBytes("$sha  TwinTap.exe")
-$p = Start-TT "$ro\TwinTap.exe"; Start-Sleep 6
-$d = Dialogs $p; $msg = ($d | ForEach-Object { Dialog-Text $_ }) -join ' '
-Check 'Update: a read-only folder explains what to do' ($msg -match 'read-only') "$msg"
+$p = Start-TT "$ro\TwinTap.exe"
+$pill = Wait-Title $p 'Update to v'; $quiet = (Dialogs $p).Count -eq 0
+[TT]::AccPress((TitleBar $p)); Start-Sleep 4
+$msg = ((Dialogs $p) | ForEach-Object { Dialog-Text $_ }) -join ' '
+Check 'Silent update: a read-only folder stays quiet, and explains when you click the pill' ($pill -and $quiet -and $msg -match 'read-only') "pill $pill, quiet ${quiet}: $msg"
 Close-Dialogs $p; Stop-TT
 $acl = Get-Acl $ro; [void]$acl.RemoveAccessRule($deny); Set-Acl $ro $acl
 
-# 6c. the real thing: 0.9.0 updates itself to the new version and restarts
-$p = Start-TT "$old\TwinTap.exe"
+# 6c. the main path: a release appears while TwinTap is open -> downloaded quietly -> installed on close
+$env:AC_TEST_CHECK_MS = '3000'
+[MiniServer]::Files['/latest'] = [Text.Encoding]::UTF8.GetBytes('{"tag_name":"v0.9.0","assets":[]}')
+$d = Fresh 'Silent'; $p = Start-TT "$d\TwinTap.exe"
+Start-Sleep 2; $before = TitleName $p
+[TT]::Hotkey($p.MainWindowHandle); Start-Sleep -Milliseconds 300     # clicking while the update arrives
+[MiniServer]::Files['/latest'] = [Text.Encoding]::UTF8.GetBytes($rel)
+$ready = Wait-Title $p 'Restart to update' 30
+$still = [TT]::Status($p.MainWindowHandle)
+[TT]::Hotkey($p.MainWindowHandle); [void](Wait-Stopped $p 5)
+Check 'Silent update: a new release is found while open and downloaded without asking' ($before -eq 'TwinTap' -and $ready -and (Dialogs $p).Count -eq 0 -and -not $p.HasExited) "before '$before', after '$(TitleName $p)'"
+Check 'Silent update: clicking carries on while it downloads' ($still -like 'Running*') "'$still'"
+Close-TT $p
+$others = @(Get-Process TwinTap -ErrorAction SilentlyContinue)
+Check 'Silent update: closing TwinTap installs it, without reopening' ((Ver "$d\TwinTap.exe") -like "$version*" -and $others.Count -eq 0) "now v$(Ver "$d\TwinTap.exe"), $($others.Count) copies running"
+$p = Start-TT "$d\TwinTap.exe"; Start-Sleep 2
+$left = @(Get-ChildItem $d -Force | ForEach-Object Name)
+Check 'Silent update: next start is the new version, with no leftover files' ($p.MainWindowHandle -ne [IntPtr]::Zero -and (TitleName $p) -eq 'TwinTap' -and $left.Count -eq 1) "title '$(TitleName $p)'; $($left -join ', ')"
+Stop-TT
+Remove-Item Env:\AC_TEST_CHECK_MS
+
+# 6d. "Restart to update" installs straight away
+$d = Fresh 'RestartNow'; $p = Start-TT "$d\TwinTap.exe"
+$ready = Wait-Title $p 'Restart to update'
+[TT]::AccPress((TitleBar $p))
 $t = Get-Date; $newP = $null
-while (((Get-Date) - $t).TotalSeconds -lt 40) {
-  Start-Sleep 1
-  $newP = Get-Process TwinTap -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $p.Id -and $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
-  if ($newP) { break }
-}
-Start-Sleep 4
-$nv = (Get-Item "$old\TwinTap.exe").VersionInfo.ProductVersion
-$left = @(Get-ChildItem $old -Force | ForEach-Object Name)
-Check 'Update: 0.9.0 updates itself and restarts as the new version' ($nv -like "$version*" -and $null -ne $newP -and $p.HasExited) "now v$nv; new window: $($null -ne $newP); old exited: $($p.HasExited)"
-Check 'Update: no leftover files afterwards' ($left.Count -eq 1) "$($left -join ', ')"
+while (((Get-Date) - $t).TotalSeconds -lt 20) { Start-Sleep 1; $newP = Get-Process TwinTap -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $p.Id -and $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1; if ($newP) { break } }
+Start-Sleep 3
+$left = @(Get-ChildItem $d -Force | ForEach-Object Name)
+Check 'Silent update: "Restart to update" restarts as the new version' ($ready -and $null -ne $newP -and $p.HasExited -and (Ver "$d\TwinTap.exe") -like "$version*") "ready $ready; now v$(Ver "$d\TwinTap.exe"); restarted $($null -ne $newP)"
+Check 'Silent update: no leftover files after restarting' ($left.Count -eq 1) "$($left -join ', ')"
 if ($newP) { $f = Shot $newP 'after-update' }
 Stop-TT
 Remove-Item Env:\AC_TEST_API
-
 # ---------------------------------------------------------------- 7. recovery from an interrupted update
 Set-Content "$app\TwinTap.exe.new" 'half a download'; Copy-Item $exe "$app\TwinTap.exe.old"
 $p = Start-TT; Start-Sleep 2

@@ -330,6 +330,7 @@ namespace AutoClicker
                 f.Bytes("/dl/TwinTap.exe", good); f.Text("/dl/TwinTap.exe.sha256", Sha(good) + "  TwinTap.exe\n");
                 string err = Download(info, out prog);
                 Check("download: good file with matching checksum", err == null && File.Exists(exe + ".new") && new FileInfo(exe + ".new").Length == good.Length, err);
+                Check("download: remembers the checked hash for installing later", info.Sha == Sha(good));
                 Thread.Sleep(200); int top; lock (prog) top = prog.Count == 0 ? -1 : prog[prog.Count - 1]; lock (prog) foreach (int v in prog) top = Math.Max(top, v);
                 Check("download: reports progress up to 100%", top == 100, prog.Count + " updates, highest " + top);
 
@@ -392,6 +393,28 @@ namespace AutoClicker
             Updater.StartProcess = (file, args) => { throw new Win32Exception(5); };
             err = Updater.InstallAndRestart();
             Check("install: if the new version can't start, the old one is put back", err != null && File.ReadAllText(exe) == "old3", err);
+
+            // Silent updates: swapped in when TwinTap closes, without restarting it
+            Updater.StartProcess = (file, args) => { started = "should not start"; };
+            started = null;
+            byte[] nb = Encoding.UTF8.GetBytes("MZ new version");
+            File.WriteAllText(exe, "running"); File.WriteAllBytes(exe + ".new", nb); File.Delete(exe + ".old");
+            err = Updater.Install(Sha(nb));
+            Check("install on close: new version in place, nothing started", err == null && File.ReadAllText(exe) == "MZ new version" && File.ReadAllText(exe + ".old") == "running" && started == null, err);
+
+            File.WriteAllText(exe, "running"); File.WriteAllBytes(exe + ".new", nb);
+            File.AppendAllText(exe + ".new", "tampered after download");
+            err = Updater.Install(Sha(nb));
+            Check("install on close: a download changed since it was checked is refused", err != null && File.ReadAllText(exe) == "running" && !File.Exists(exe + ".new"), err);
+
+            File.WriteAllText(exe, "running"); File.Delete(exe + ".new");
+            err = Updater.Install(Sha(nb));
+            Check("install on close: nothing downloaded leaves the app alone", err != null && File.ReadAllText(exe) == "running", err);
+
+            Updater.StartProcess = (file, args) => { started = file + " " + args; };
+            File.WriteAllText(exe, "running"); File.WriteAllBytes(exe + ".new", nb);
+            err = Updater.InstallAndRestart(Sha(nb));
+            Check("restart to update: checks the download, swaps and restarts", err == null && File.ReadAllText(exe) == "MZ new version" && started != null && started.Contains("--wait-pid"), err);
 
             File.WriteAllText(exe + ".old", "x"); File.WriteAllText(exe + ".new", "y");
             Updater.CleanupOldFiles();

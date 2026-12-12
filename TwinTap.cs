@@ -34,7 +34,7 @@ namespace AutoClicker
 #if UPDATE_TEST
         public const string Version = "0.9.0";       // test builds pretend to be old so they find an "update"
 #else
-        public const string Version = "1.0.1";       // bump this for every release; tag the GitHub release "v1.0.0" etc.
+        public const string Version = "1.0.2";       // bump this for every release; tag the GitHub release "v1.0.0" etc.
 #endif
         public const string Publisher = "JC Labs";
         // GitHub repo that hosts releases, as "owner/repo". Leave empty to turn update checks off.
@@ -75,13 +75,16 @@ namespace AutoClicker
     }
 
     // ===================================================================== updater
-    // Checks the latest GitHub release of AppInfo.UpdateRepo. If its tag (e.g. "v1.2.0") is newer than
-    // AppInfo.Version, downloads the release's .exe asset next to the running exe, verifies it (and its
-    // optional "<name>.sha256" asset), swaps it in and restarts. No files are kept outside the exe's folder.
+    // Checks the latest GitHub release of AppInfo.UpdateRepo at start and every few hours. If its tag
+    // (e.g. "v1.2.0") is newer than AppInfo.Version, it quietly downloads the release's .exe next to the
+    // running one and checks it against the release's "<name>.exe.sha256". The new version is swapped in
+    // when TwinTap closes (or straight away from the "Restart to update" pill). No files are kept outside
+    // the exe's folder.
     class UpdateInfo
     {
         public Version Version;
         public string Tag, ExeUrl, ShaUrl;
+        public string Sha;   // the verified SHA-256 of the downloaded file, filled in by Download
     }
 
     static class Updater
@@ -99,6 +102,12 @@ namespace AutoClicker
         internal static string ExePathOverride = null;
         internal static Action<string, string> StartProcess = (file, args) => Process.Start(file, args);
         internal static int TimeoutMs = 20000;
+#if UPDATE_TEST
+        // Test builds can check every few seconds instead of every 4 hours.
+        internal static int CheckEveryMs { get { int ms; return int.TryParse(Environment.GetEnvironmentVariable("AC_TEST_CHECK_MS"), out ms) && ms > 0 ? ms : 4 * 3600 * 1000; } }
+#else
+        internal static int CheckEveryMs { get { return 4 * 3600 * 1000; } }
+#endif
 
         static string ExePath { get { return ExePathOverride ?? Application.ExecutablePath; } }
         static string NewPath { get { return ExePath + ".new"; } }
@@ -215,6 +224,7 @@ namespace AutoClicker
                         using (SHA256 h = SHA256.Create()) using (FileStream fs = File.OpenRead(NewPath))
                             actual = BitConverter.ToString(h.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
                         if (actual != expected) throw new Exception("The download didn't match its checksum, so it was discarded.");
+                        info.Sha = actual;
                     }
                 }
                 catch (UnauthorizedAccessException)
@@ -229,15 +239,38 @@ namespace AutoClicker
             t.Start();
         }
 
-        // Swaps the downloaded exe in and launches it. Returns an error message, or null on success.
-        public static string InstallAndRestart()
+        static string Hash(string path)
+        {
+            using (SHA256 h = SHA256.Create()) using (FileStream fs = File.OpenRead(path))
+                return BitConverter.ToString(h.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
+        }
+
+        // Puts the downloaded exe in place of the running one (Windows allows renaming a running exe; the
+        // old file is deleted the next time TwinTap starts). The download is checked again first, in case it
+        // was changed while it waited. Returns an error message, or null on success.
+        static void Swap(string sha)
+        {
+            if (!File.Exists(NewPath)) throw new FileNotFoundException("The update hasn't been downloaded.", NewPath);
+            if (sha != null && Hash(NewPath) != sha) { try { File.Delete(NewPath); } catch { } throw new Exception("The downloaded update changed since it was checked, so it was discarded."); }
+            if (File.Exists(OldPath)) File.Delete(OldPath);
+            File.Move(ExePath, OldPath);
+            try { File.Move(NewPath, ExePath); }
+            catch { File.Move(OldPath, ExePath); throw; }
+        }
+
+        // Used when TwinTap closes: the next start is the new version.
+        public static string Install(string sha)
+        {
+            try { Swap(sha); return null; }
+            catch (Exception ex) { return ex.Message; }
+        }
+
+        // Used by "Restart to update": swaps, then starts the new version, which waits for this one to close.
+        public static string InstallAndRestart(string sha = null)
         {
             try
             {
-                if (File.Exists(OldPath)) File.Delete(OldPath);
-                File.Move(ExePath, OldPath);          // Windows allows renaming a running exe
-                try { File.Move(NewPath, ExePath); }
-                catch { File.Move(OldPath, ExePath); throw; }
+                Swap(sha);
                 try { StartProcess(ExePath, "--wait-pid " + Process.GetCurrentProcess().Id); }
                 catch { File.Move(ExePath, NewPath); File.Move(OldPath, ExePath); throw; } // couldn't start it: put the old one back
                 return null;
@@ -830,7 +863,7 @@ namespace AutoClicker
         {
             TitleBar t;
             public Acc(TitleBar t) : base(t) { this.t = t; }
-            public override string Name { get { return t.Focused ? t.PartName(t.focusPart) : t.Text; } set { } }
+            public override string Name { get { return t.Focused ? t.PartName(t.focusPart) : t.Text + (string.IsNullOrEmpty(t.badge) ? "" : ", " + t.badge); } set { } }
             public override AccessibleRole Role { get { return t.Focused ? AccessibleRole.PushButton : AccessibleRole.TitleBar; } }
             public override string Description { get { return "Left and right arrows: version, update, minimise, close. Enter to press."; } }
             public override void DoDefaultAction() { t.Activate(t.focusPart); }
@@ -857,7 +890,16 @@ namespace AutoClicker
         Rectangle PartRect(int p) { return p == 4 ? VersionRect : p == 3 ? BadgeRect : p == 1 ? MinRect : CloseRect; }
 
         // Text shown in the blurple pill (e.g. "Update to v1.1.0"); null hides it.
-        public string Badge { get { return badge; } set { badge = value; if (focusPart == 3 && string.IsNullOrEmpty(value)) focusPart = 4; Invalidate(); } }
+        public string Badge
+        {
+            get { return badge; }
+            set
+            {
+                if (badge == value) return;
+                badge = value; if (focusPart == 3 && string.IsNullOrEmpty(value)) focusPart = 4;
+                Invalidate(); AccessibilityNotifyClients(AccessibleEvents.NameChange, -1);
+            }
+        }
 
         Rectangle MinRect { get { return new Rectangle(Width - Theme.S(92), 0, Theme.S(46), Height); } }
         Rectangle CloseRect { get { return new Rectangle(Width - Theme.S(46), 0, Theme.S(46), Height); } }
@@ -1049,8 +1091,10 @@ namespace AutoClicker
         Keys currentHotkey = Keys.F6;
         bool capturingHotkey;
         TitleBar title;
-        UpdateInfo pendingUpdate;
-        bool updateBusy;
+        UpdateInfo pendingUpdate;   // a newer release that hasn't been downloaded yet (or failed to)
+        UpdateInfo readyUpdate;     // downloaded and checked: installs when TwinTap closes
+        bool updateBusy, restarting;
+        System.Windows.Forms.Timer updateTimer;
 
         static int S(float v) { return Theme.S(v); }
 
@@ -1079,7 +1123,7 @@ namespace AutoClicker
 
             title = new TitleBar(this);
             Place(this, title, 0, 0, 480, 36);
-            title.BadgeClick += delegate { InstallUpdate(); };
+            title.BadgeClick += delegate { OnBadgeClick(); };
             title.TabIndex = 100; // after the main controls
             clicker.Progress += c => { long id = clicker.CurrentRunId; try { BeginInvoke((MethodInvoker)delegate { if (id == runId) status.Set("Running  ·  " + c.ToString("N0") + " clicks", Theme.Green); }); } catch { } };
             clicker.Stopped += (id, c) => { try { BeginInvoke((MethodInvoker)delegate { OnStopped(id, c); }); } catch { } };
@@ -1174,9 +1218,17 @@ namespace AutoClicker
             base.OnShown(e);
             ActiveControl = null;
             CheckForUpdates(false);
+            // Long-running copies look again every few hours.
+            updateTimer = new System.Windows.Forms.Timer { Interval = Updater.CheckEveryMs };
+            updateTimer.Tick += delegate { if (readyUpdate == null) CheckForUpdates(false); };
+            updateTimer.Start();
         }
 
         // ---------------------------------------------------------- updates
+        // Updates install themselves: a newer release is downloaded and checked in the background without
+        // asking, then swapped in when TwinTap closes. Restarting on its own would throw away whatever was
+        // set up (TwinTap keeps no settings), so it never does; the "Restart to update" pill is there for
+        // anyone who wants the new version straight away.
         void CheckForUpdates(bool manual)
         {
             if (updateBusy) return;
@@ -1185,7 +1237,7 @@ namespace AutoClicker
                 if (manual) MessageBox.Show(this, "You're on v" + AppInfo.Version + ".\n\nUpdate checks aren't set up in this build yet.", AppInfo.Name);
                 return;
             }
-            if (manual && pendingUpdate != null) { InstallUpdate(); return; }
+            if (manual && readyUpdate != null) { RestartToUpdate(); return; }
             updateBusy = true;
             if (manual) title.VersionText = "checking…";
             title.Invalidate();
@@ -1200,19 +1252,9 @@ namespace AutoClicker
                         updateBusy = false;
                         title.VersionText = "v" + AppInfo.Version;
                         title.Invalidate();
-                        if (info != null)
-                        {
-                            pendingUpdate = info;
-                            title.Badge = "Update to v" + info.Version;
-#if UPDATE_TEST
-                            manual = true; // test build installs straight away
-#endif
-                            if (manual) InstallUpdate();
-                        }
+                        if (info != null) DownloadUpdate(info, manual);
                         else if (manual)
-                        {
                             MessageBox.Show(this, err != null ? "Couldn't check for updates:\n" + err : "You're on the latest version (v" + AppInfo.Version + ").", AppInfo.Name);
-                        }
                     });
                 }
                 catch { }
@@ -1221,27 +1263,45 @@ namespace AutoClicker
             t.Start();
         }
 
-        void InstallUpdate()
+        // Quiet unless asked for: a failed background download leaves an "Update to vX" pill, and clicking
+        // that tries again and explains what went wrong.
+        void DownloadUpdate(UpdateInfo info, bool manual)
         {
-            if (pendingUpdate == null || updateBusy) return;
-#if !UPDATE_TEST
-            if (MessageBox.Show(this, "Version " + pendingUpdate.Version + " is available (you have " + AppInfo.Version + ").\n\nDownload and install it now? " + AppInfo.Name + " will restart.",
-                    AppInfo.Name, MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes) return;
-#endif
-
-            StopClicking();
+            if (updateBusy || readyUpdate != null) return;
+            pendingUpdate = info;
             updateBusy = true;
-            title.Badge = "Downloading…";
-            Updater.Download(pendingUpdate, this,
-                p => { title.Badge = "Downloading " + p + "%"; },
+            if (manual) title.Badge = "Downloading…";
+            Updater.Download(info, this,
+                p => { if (manual) title.Badge = "Downloading " + p + "%"; },
                 err =>
                 {
-                    if (err == null) err = Updater.InstallAndRestart();
-                    if (err == null) { Close(); return; }
                     updateBusy = false;
-                    title.Badge = "Update to v" + pendingUpdate.Version;
-                    MessageBox.Show(this, "The update failed:\n" + err, AppInfo.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    if (err == null)
+                    {
+                        readyUpdate = info; pendingUpdate = null;
+                        title.Badge = "Restart to update";
+                        return;
+                    }
+                    title.Badge = "Update to v" + info.Version;
+                    if (manual) MessageBox.Show(this, "The update failed:\n" + err, AppInfo.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 });
+        }
+
+        void OnBadgeClick()
+        {
+            if (readyUpdate != null) RestartToUpdate();
+            else if (pendingUpdate != null) DownloadUpdate(pendingUpdate, true);
+        }
+
+        void RestartToUpdate()
+        {
+            if (readyUpdate == null) return;
+            StopClicking();
+            string err = Updater.InstallAndRestart(readyUpdate.Sha);
+            if (err == null) { restarting = true; Close(); return; }
+            readyUpdate = null; pendingUpdate = null;
+            title.Badge = null;
+            MessageBox.Show(this, "The update failed:\n" + err, AppInfo.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -1418,6 +1478,9 @@ namespace AutoClicker
         {
             StopClicking();
             Native.UnregisterHotKey(Handle, HOTKEY_ID);
+            if (updateTimer != null) updateTimer.Stop();
+            // A downloaded update goes in now, quietly, so the next start is the new version.
+            if (readyUpdate != null && !restarting) Updater.Install(readyUpdate.Sha);
             base.OnFormClosing(e);
         }
     }

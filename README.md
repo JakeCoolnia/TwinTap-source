@@ -35,19 +35,20 @@ Test builds (they go in `test\out\`, which git ignores):
 
 `AppInfo.UpdateRepo` names the repo whose releases hold the app (`JakeCoolnia/TwinTap`). Set it to `""` to build a copy that never goes online.
 
-1. At start (and when you click the version number in the title bar), the app reads `https://api.github.com/repos/<UpdateRepo>/releases/latest`.
-2. If the release's tag is a newer version than `AppInfo.Version`, an **Update to vX.Y.Z** pill appears in the title bar.
-3. Clicking it downloads the release's `.exe` asset to `TwinTap.exe.new` next to the running exe. The download must start with `MZ` and match the `.exe.sha256` asset, or it's deleted. A release without a `.exe.sha256` is never offered.
-4. The running exe is renamed to `TwinTap.exe.old` (Windows allows renaming a running exe), the new one takes its name, and it's started with `--wait-pid <old pid>` so it waits for the old copy to close before it registers the hotkey.
+Updates are silent: nothing asks, and TwinTap never restarts on its own (it keeps no settings, so a surprise restart would throw away whatever was set up).
+
+1. At start and every 4 hours while it's open (and when you click the version number in the title bar), the app reads `https://api.github.com/repos/<UpdateRepo>/releases/latest`.
+2. If the release's tag is a newer version than `AppInfo.Version`, it quietly downloads the release's `.exe` asset to `TwinTap.exe.new` next to the running exe. The download must start with `MZ` and match the `.exe.sha256` asset, or it's deleted. A release without a `.exe.sha256` is never used. Clicking carries on throughout.
+3. Once it's checked, a **Restart to update** pill appears in the title bar.
+4. When TwinTap closes, the download is checked again, the running exe is renamed to `TwinTap.exe.old` (Windows allows renaming a running exe) and the new one takes its name, so the next start is the new version. **Restart to update** does the same straight away and starts the new version with `--wait-pid <old pid>`, so it waits for the old copy to close before it registers the hotkey.
 5. On start, the app deletes any leftover `.old` or `.new` file next to it.
 
-If the exe's folder isn't writable (e.g. Program Files), the update stops with a message asking you to move it.
-
+If a background download fails (no checksum match, a read-only folder such as Program Files, a dropped connection), there's no pop-up: an **Update to vX.Y.Z** pill appears instead, and clicking it tries again and explains what went wrong.
 Every request gives up after 20 seconds, so a stuck connection can't leave "checking…" up for minutes.
 
 ### Testing the updater
 
-Building with `-define:UPDATE_TEST` makes a copy that reports version `0.9.0`, reads the release JSON from the URL in the `AC_TEST_API` environment variable instead of GitHub, and installs an update without asking. Point it at a local server that serves a release JSON, the new exe and its `.sha256` to try the whole download, check, swap and restart. Normal builds contain none of this.
+Building with `-define:UPDATE_TEST` makes a copy that reports version `0.9.0`, reads the release JSON from the URL in the `AC_TEST_API` environment variable instead of GitHub, and checks every `AC_TEST_CHECK_MS` milliseconds instead of every 4 hours when that's set. Point it at a local server that serves a release JSON, the new exe and its `.sha256` to try the whole download, check and swap. Normal builds contain none of this.
 
 ## Test it
 
@@ -55,9 +56,9 @@ The same release checks as Zero+ (minus its 8-hour soak):
 
 | Command | What it checks |
 |---|---|
-| `.\test\run-unit.ps1` | 55 unit tests: version parsing, number boxes, the click engine (exact counts, speed accuracy at 1/10/100 ms, random timing, double clicks, fixed spot, instant stop, 3,000 rapid start/stops never running two loops), and the updater against a local fake GitHub (newer/older/odd releases, timeouts, wrong checksum, not-a-program, missing checksum, 404, read-only folder, swap, put-back on failure, cleanup) |
+| `.\test\run-unit.ps1` | 60 unit tests: version parsing, number boxes, the click engine (exact counts, speed accuracy at 1/10/100 ms, random timing, double clicks, fixed spot, instant stop, 3,000 rapid start/stops never running two loops), and the updater against a local fake GitHub (newer/older/odd releases, timeouts, wrong checksum, not-a-program, missing checksum, 404, read-only folder, install on close, a download changed after it was checked, restart to update, put-back on failure, cleanup) |
 | `powershell -File test\budgets.ps1` | Speed and size limits in `test\budgets.json`: exe size, startup time, memory, GDI/USER objects, handles, threads, idle CPU, CPU while clicking, and clicks per second at 1 ms while minimised. Uses the dry-run build, so the mouse is never touched |
-| `powershell -File test\sandbox\run-sandbox.ps1` | In Windows Sandbox (a throwaway Windows with no network): first start on a clean PC, no files written anywhere, real left/right/middle and double clicks counted by a target window, speed while minimised, the F6 hotkey and changing it with the real keyboard, a second copy fighting over the hotkey, Tab/arrow/Space keyboard use, screen-reader names, leak rounds (200 start/stops, 25 pick screens, 25 hotkey changes), screenshots compared with `test\visual\baseline`, self-update from 0.9.0, a tampered download, a read-only folder, and cleanup after an interrupted update. Add `-UpdateBaselines` after a deliberate design change |
+| `powershell -File test\sandbox\run-sandbox.ps1` | In Windows Sandbox (a throwaway Windows with no network): first start on a clean PC, no files written anywhere, real left/right/middle and double clicks counted by a target window, speed while minimised, the F6 hotkey and changing it with the real keyboard, a second copy fighting over the hotkey, Tab/arrow/Space keyboard use, screen-reader names, leak rounds (200 start/stops, 25 pick screens, 25 hotkey changes), screenshots compared with `test\visual\baseline`, silent updates from 0.9.0 (a release appearing while it's open and clicking, downloaded without asking, installed on close; "Restart to update"; a tampered download; a read-only folder), and cleanup after an interrupted update. Add `-UpdateBaselines` after a deliberate design change |
 
 Screenshots and the log of the last Sandbox run land in `test\sandbox\results\` (ignored by git).
 
