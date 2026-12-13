@@ -30,6 +30,7 @@ Test builds (they go in `test\out\`, which git ignores):
 2. Run the tests (see [Test it](#test-it)); all of them must pass.
 3. Run `.\build.ps1`.
 4. Make a release on [JakeCoolnia/TwinTap](https://github.com/JakeCoolnia/TwinTap/releases) tagged `v` + that version (`v1.0.1`), and attach both `TwinTap.exe` and `TwinTap.exe.sha256`.
+5. Run `powershell -File make-screenshots.ps1` and copy the PNGs from `test\out\screenshots\` to the downloads repo's `screenshots\` folder, so they show the new version.
 
 ## How updates work
 
@@ -70,6 +71,7 @@ Screenshots and the log of the last Sandbox run land in `test\sandbox\results\` 
 | `build.ps1` | Builds `TwinTap.exe` and its checksum |
 | `test\` | The tests above, plus `Probe.cs` (reads TwinTap's windows the way screen readers do) |
 | `make-icon.ps1` | Draws `app.ico` (7 sizes, 16 to 256 px). The title bar draws the same logo in `Theme.DrawLogo` |
+| `make-screenshots.ps1` | Makes the screenshots for the downloads repo and the website (the plain window, and the window on a 1280×800 backdrop with default settings, set up, and choosing a hotkey). Uses a dry-run build driven by window messages, so your mouse and keyboard are never used |
 
 ## How clicking works
 
