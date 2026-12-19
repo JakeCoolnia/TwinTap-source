@@ -1,7 +1,7 @@
 # Makes the screenshots for the downloads repo (JakeCoolnia/TwinTap) and the website:
-#   main.png        the plain window (480x612)
+#   main.png        the plain window (480x672)
 #   overview.png    the window on a 1280x800 backdrop, default settings
-#   configured.png  250 ms, right button, double click, 500 clicks, fixed spot at 960, 540
+#   configured.png  20 a second, right double clicks, for 5 minutes, at 960, 540, after a 3-second countdown
 #   hotkey.png      choosing a new start/stop hotkey ("Press a key")
 # Builds a dry-run copy first (it never touches the real mouse) and drives it with posted window
 # messages, so your own mouse and keyboard are never used and nothing outside the app is clicked.
@@ -125,18 +125,23 @@ try {
 
   # Configured (positions are in the window's 96-dpi layout units)
   $a = Start-App; $h = $a.H
-  [Shot]::SetText($h, 327, 118, '250')        # milliseconds box
-  [Shot]::Click($h, 153, 231)                 # Mouse button: Right
-  [Shot]::Click($h, 410, 231)                 # Click type: Double
-  [Shot]::Click($h, 214, 343)                 # Repeat: Fixed count
-  [Shot]::SetText($h, 372, 343, '500')        # Number of clicks
+  [Shot]::Click($h, 408, 66)                  # Set speed by: Per second
+  Start-Sleep -Milliseconds 200
+  [Shot]::SetText($h, 109, 118, '20')         # Clicks per second
+  [Shot]::Click($h, 126, 231)                 # Mouse button: Right
+  [Shot]::Click($h, 318, 231)                 # Click type: Double
+  [Shot]::Click($h, 271, 343)                 # Repeat: Time
+  Start-Sleep -Milliseconds 200
+  [Shot]::SetText($h, 362, 343, '5')          # Minutes
+  [Shot]::SetText($h, 424, 343, '0')          # Seconds
   [Shot]::Click($h, 154, 455)                 # Click at: Fixed spot
   [Shot]::SetText($h, 360, 455, '960')        # X
   [Shot]::SetText($h, 430, 455, '540')        # Y
+  [Shot]::SetText($h, 162, 520, '3')          # Start delay
   Save-Shot $a 'configured'; $a.P | Stop-Process
 
   # Choosing a hotkey
-  $a = Start-App; [Shot]::Press($a.H, 193, 576); Save-Shot $a 'hotkey'; $a.P | Stop-Process
+  $a = Start-App; [Shot]::Press($a.H, 193, 636); Save-Shot $a 'hotkey'; $a.P | Stop-Process
 } finally {
   Get-Process -Name 'TwinTap-shots' -ErrorAction SilentlyContinue | Stop-Process -Force
   Start-Sleep -Milliseconds 300
