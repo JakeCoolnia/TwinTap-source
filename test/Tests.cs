@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Drawing;
 using System.IO;
 using System.Net;
 using System.Security.Cryptography;
@@ -29,6 +30,10 @@ namespace AutoClicker
             KeyNames();
             Inputs();
             ClickEngine();
+            NewIn11();
+            EmergencyStop();
+            Layout();
+            UpdateEtag();
             UpdateCheck();
             UpdateDownload();
             UpdateInstall();
@@ -70,7 +75,8 @@ namespace AutoClicker
         // ------------------------------------------------------------------ click engine
         class Probe
         {
-            public long Clicks, Presses, Moves, Concurrent, MaxConcurrent;
+            public long Clicks, Presses, Moves, Concurrent, MaxConcurrent, Downs, Ups;
+            public readonly List<string> PressLog = new List<string>();
             public int LastX, LastY;
             public readonly List<long> Times = new List<long>();
             public readonly Stopwatch Sw = Stopwatch.StartNew();
@@ -88,6 +94,12 @@ namespace AutoClicker
                     Interlocked.Add(ref Presses, dbl ? 2 : 1);
                     if (Record) lock (Times) Times.Add(Sw.ElapsedTicks);
                     Interlocked.Decrement(ref Concurrent);
+                };
+                c.Press = f =>
+                {
+                    bool down = f == Native.LEFTDOWN || f == Native.RIGHTDOWN || f == Native.MIDDLEDOWN;
+                    if (down) Interlocked.Increment(ref Downs); else Interlocked.Increment(ref Ups);
+                    lock (PressLog) PressLog.Add((down ? "down@" : "up@") + Sw.ElapsedMilliseconds);
                 };
                 return c;
             }
@@ -203,6 +215,170 @@ namespace AutoClicker
             Check("crash handler: StopAll stops clicking", !c.Running);
         }
 
+        // ------------------------------------------------------------------ 1.1: clicks per second, hold, time limit, start delay
+        static long RunToEnd(Clicker c, ClickSettings s, int timeoutMs, out long count, out long ms)
+        {
+            long got = -1; ManualResetEvent done = new ManualResetEvent(false);
+            Action<long, long> h = (id, n) => { got = n; done.Set(); };
+            c.Stopped += h;
+            Stopwatch sw = Stopwatch.StartNew();
+            c.Start(s);
+            bool fin = done.WaitOne(timeoutMs);
+            ms = sw.ElapsedMilliseconds;
+            c.Stopped -= h;
+            count = got;
+            return fin ? 1 : 0;
+        }
+
+        static void NewIn11()
+        {
+            long n, ms;
+            // Clicks per second: 40/s is 25 ms apart; 3/s is 333.3 ms (not rounded to 333)
+            Probe p = new Probe(); Clicker c = p.Make();
+            RunFor(c, new ClickSettings { Interval = 1000.0 / 40 }, 2000, out n);
+            Check("per second: 40 a second for 2 s", Math.Abs(p.Clicks - 81) <= 2, p.Clicks + " clicks, expected 81");
+            p = new Probe(); c = p.Make();
+            RunToEnd(c, new ClickSettings { Interval = 1000.0 / 3, MaxClicks = 31 }, 15000, out n, out ms);
+            Check("per second: 3 a second keeps exact time (31 clicks in 10 s, not 9.99 s)", n == 31 && ms >= 9990 && ms <= 10100, ms + " ms");
+
+            // Time limit: stops by itself, with the right number of clicks
+            p = new Probe(); c = p.Make();
+            RunToEnd(c, new ClickSettings { Interval = 100, MaxMs = 2000 }, 5000, out n, out ms);
+            Check("time limit: 2 s at 100 ms gives 20 clicks, then stops by itself", n == 20 && p.Clicks == 20 && !c.Running, n + " clicks");
+            Check("time limit: stops on time", ms >= 1990 && ms <= 2150, ms + " ms");
+            p = new Probe(); c = p.Make();
+            RunToEnd(c, new ClickSettings { Interval = 1, MaxMs = 1000, MaxClicks = 10 }, 5000, out n, out ms);
+            Check("time limit and count: whichever comes first", n == 10 && ms < 500, n + " clicks in " + ms + " ms");
+
+            // Start delay: nothing happens until it's over, then clicking runs as normal
+            p = new Probe(); c = p.Make();
+            long firstAt = -1;
+            c.Progress += k => { if (firstAt < 0) firstAt = p.Sw.ElapsedMilliseconds; };
+            long t0 = p.Sw.ElapsedMilliseconds;
+            RunToEnd(c, new ClickSettings { Interval = 10, MaxClicks = 5, StartDelayMs = 1500 }, 5000, out n, out ms);
+            Check("start delay: first click after 1.5 s, then the run as set", n == 5 && firstAt - t0 >= 1490 && ms >= 1530 && ms <= 1700, "first click at " + (firstAt - t0) + " ms, done at " + ms + " ms");
+            p = new Probe(); c = p.Make();
+            long stopMs = RunFor(c, new ClickSettings { Interval = 1, StartDelayMs = 5000 }, 300, out n);
+            Check("start delay: stopping during the countdown ends at once with no clicks", n == 0 && p.Clicks == 0 && p.Downs == 0 && stopMs <= 100 && !c.Running, n + " clicks, " + stopMs + " ms");
+            p = new Probe(); c = p.Make();
+            RunToEnd(c, new ClickSettings { Interval = 100, MaxMs = 1000, StartDelayMs = 1000 }, 5000, out n, out ms);
+            Check("start delay: doesn't count towards the time limit", n == 10 && ms >= 1990 && ms <= 2150, n + " clicks in " + ms + " ms");
+
+            // Hold: press, wait, release, every time
+            p = new Probe(); c = p.Make();
+            RunToEnd(c, new ClickSettings { Interval = 200, HoldMs = 60, MaxClicks = 3 }, 5000, out n, out ms);
+            List<long> holds = new List<long>();
+            lock (p.PressLog) for (int i = 0; i + 1 < p.PressLog.Count; i += 2)
+                    if (p.PressLog[i].StartsWith("down@") && p.PressLog[i + 1].StartsWith("up@"))
+                        holds.Add(long.Parse(p.PressLog[i + 1].Substring(3)) - long.Parse(p.PressLog[i].Substring(5)));
+            Check("hold: 3 clicks, each held about 60 ms", n == 3 && p.Clicks == 0 && holds.Count == 3 && holds.TrueForAll(h => h >= 58 && h <= 80), string.Join(", ", holds) + " ms");
+            Check("hold: still 200 ms from one click to the next", ms >= 450 && ms <= 520, ms + " ms");
+            p = new Probe(); c = p.Make();
+            RunToEnd(c, new ClickSettings { Interval = 50, HoldMs = 10, MaxClicks = 4, Double = true }, 5000, out n, out ms);
+            Check("hold: a double click is two held presses", n == 4 && p.Downs == 8 && p.Ups == 8, p.Downs + " down, " + p.Ups + " up");
+            p = new Probe(); c = p.Make();
+            stopMs = RunFor(c, new ClickSettings { Interval = 1, HoldMs = 5000 }, 300, out n);
+            Check("hold: stopping mid-hold lets go of the button straight away", p.Downs == 1 && p.Ups == 1 && stopMs <= 100 && !c.Running, p.Downs + " down, " + p.Ups + " up, " + stopMs + " ms");
+        }
+
+        // ------------------------------------------------------------------ 1.1: emergency stop (corner of the screen)
+        static void EmergencyStop()
+        {
+            Rectangle main = new Rectangle(0, 0, 1920, 1080), right = new Rectangle(1920, 0, 2560, 1440), above = new Rectangle(0, -1080, 1920, 1080);
+            Rectangle[] one = { main }, two = { main, right }, stacked = { main, above };
+            Check("corner: each corner of a single screen", CornerGuard.InCorner(new Point(0, 0), one) && CornerGuard.InCorner(new Point(1919, 0), one) && CornerGuard.InCorner(new Point(0, 1079), one) && CornerGuard.InCorner(new Point(1919, 1079), one));
+            Check("corner: within a few pixels counts, further in doesn't", CornerGuard.InCorner(new Point(2, 2), one) && !CornerGuard.InCorner(new Point(3, 0), one) && !CornerGuard.InCorner(new Point(960, 0), one) && !CornerGuard.InCorner(new Point(0, 540), one));
+            Check("corner: where two side-by-side screens meet isn't a corner", !CornerGuard.InCorner(new Point(1919, 0), two) && !CornerGuard.InCorner(new Point(1920, 0), two));
+            Check("corner: the outer corners of two screens still are", CornerGuard.InCorner(new Point(0, 0), two) && CornerGuard.InCorner(new Point(4479, 0), two) && CornerGuard.InCorner(new Point(4479, 1439), two));
+            Check("corner: the lower-right corner of the smaller screen, beside the taller one, isn't", !CornerGuard.InCorner(new Point(1919, 1079), two) && CornerGuard.InCorner(new Point(0, 1079), two));
+            Check("corner: stacked screens, the shared edge isn't a corner", !CornerGuard.InCorner(new Point(0, 0), stacked) && CornerGuard.InCorner(new Point(0, -1080), stacked));
+            // Fixed spot at the centre: the cursor keeps going back there, but the user's pushes add up.
+            Point spot = new Point(960, 540), vp = spot;
+            for (int i = 0; i < 5; i++) vp = CornerGuard.Track(vp, spot, new Point(spot.X - 300, spot.Y - 200), one);
+            Check("corner: in fixed-spot mode, pushes add up to the top-left corner", vp == new Point(0, 0) && CornerGuard.InCorner(vp, one), vp.ToString());
+            vp = CornerGuard.Track(new Point(100, 100), new Point(500, 500), new Point(520, 490), one);
+            Check("corner: a small move moves the virtual pointer by the same amount", vp == new Point(120, 90), vp.ToString());
+            vp = CornerGuard.Track(new Point(1900, 500), new Point(1900, 500), new Point(1950, 500), two);
+            Check("corner: the pointer crosses onto the next screen", vp == new Point(1950, 500), vp.ToString());
+            vp = CornerGuard.Track(new Point(100, 1000), new Point(0, 0), new Point(0, 300), two);
+            Check("corner: off the bottom of the shorter screen, it's held on the nearest one", vp == new Point(100, 1079), vp.ToString());
+            Check("tagged clicks: TwinTap's own input is marked", Native.Marker != IntPtr.Zero);
+        }
+
+        // ------------------------------------------------------------------ 1.1: layout at every display scale
+        static void Layout()
+        {
+            foreach (float scale in new[] { 1f, 1.25f, 1.5f, 1.75f, 2f })
+            {
+                Theme.SetScale(scale);
+                List<string> bad = new List<string>();
+                using (MainForm f = new MainForm())
+                {
+                    Walk(f, bad);
+                    // 1080p laptop at 150%: 1032 px of screen above the taskbar
+                    if (scale <= 1.5f && f.Height > 1032) bad.Add("window " + f.Height + " px tall");
+                }
+                Check("layout at " + (scale * 100) + "%: nothing overlaps, spills or gets cut off", bad.Count == 0, bad.Count == 0 ? null : string.Join("; ", bad));
+            }
+            Theme.SetScale(1f);
+        }
+
+        static void Walk(Control parent, List<string> bad)
+        {
+            List<Control> kids = new List<Control>();
+            foreach (Control c in parent.Controls) if (c.Visible || !(parent is Form) && c.Parent != null) kids.Add(c);
+            foreach (Control c in parent.Controls)
+            {
+                string name = c.AccessibleName ?? c.Text ?? c.GetType().Name;
+                if (!(c is TextBox) && !parent.ClientRectangle.Contains(c.Bounds)) bad.Add(name + " sticks out of " + (parent.AccessibleName ?? parent.Text));
+                RoundButton b = c as RoundButton;
+                if (b != null)
+                {
+                    foreach (string text in new[] { b.Text, "Start  (Num 0)", "Stop  (Num 0)", "Press a key" })
+                    {
+                        if (b.Width > Theme.S(200) && text == "Press a key") continue;
+                        if (b.Width < Theme.S(200) && text.Contains("(")) continue;
+                        if (TextRenderer.MeasureText(text, b.TextFont).Width > b.Width - Theme.S(8)) bad.Add("'" + text + "' too wide for its button");
+                    }
+                }
+                Segmented s = c as Segmented;
+                if (s != null)
+                    for (int i = 0; i < s.Items.Length; i++)
+                        if (TextRenderer.MeasureText(s.Items[i], Theme.ButtonFont).Width > s.ItemRect(i).Width - Theme.S(4)) bad.Add("'" + s.Items[i] + "' too wide in " + s.AccessibleName);
+                Card card = c as Card;
+                if (card != null)
+                {
+                    List<KeyValuePair<string, Point>> caps = new List<KeyValuePair<string, Point>>(card.Captions);
+                    foreach (KeyValuePair<string, Point> a in caps)
+                    {
+                        if (a.Key == "") continue;
+                        int w = TextRenderer.MeasureText(a.Key, Theme.Small).Width;
+                        if (a.Value.X + w > card.Width - Theme.S(8)) bad.Add("caption '" + a.Key + "' runs off " + card.AccessibleName);
+                        foreach (KeyValuePair<string, Point> o in caps)
+                            if (o.Key != "" && o.Value.Y == a.Value.Y && o.Value.X > a.Value.X && a.Value.X + w > o.Value.X - Theme.S(4)) bad.Add("captions '" + a.Key + "' and '" + o.Key + "' touch");
+                    }
+                    foreach (KeyValuePair<string, Rectangle> nt in card.Notes)
+                    {
+                        Size need = TextRenderer.MeasureText(nt.Key, Theme.Small, new Size(nt.Value.Width, 1000), TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
+                        if (need.Height > nt.Value.Height) bad.Add("note '" + nt.Key + "' doesn't fit");
+                    }
+                }
+                Walk(c, bad);
+            }
+            // visible siblings mustn't overlap
+            List<Control> vis = new List<Control>();
+            foreach (Control c in parent.Controls) if (!(c is TextBox) && IsShown(c)) vis.Add(c);
+            for (int i = 0; i < vis.Count; i++)
+                for (int j = i + 1; j < vis.Count; j++)
+                    if (vis[i].Bounds.IntersectsWith(vis[j].Bounds)) bad.Add((vis[i].AccessibleName ?? vis[i].Text) + " overlaps " + (vis[j].AccessibleName ?? vis[j].Text));
+        }
+        // Visible as far as the control itself says (the form isn't shown in tests).
+        static bool IsShown(Control c)
+        {
+            System.Reflection.MethodInfo m = typeof(Control).GetMethod("GetState", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            return (bool)m.Invoke(c, new object[] { 2 /*STATE_VISIBLE*/ });
+        }
+
         // ------------------------------------------------------------------ fake GitHub
         class FakeServer : IDisposable
         {
@@ -246,6 +422,32 @@ namespace AutoClicker
                 Routes[path] = ctx => { ctx.Response.ContentLength64 = body.Length; ctx.Response.OutputStream.Write(body, 0, body.Length); return true; };
             }
             public void Dispose() { try { l.Stop(); l.Close(); } catch { } }
+        }
+
+        // ------------------------------------------------------------------ 1.1: "304 Not Modified" when nothing changed
+        static void UpdateEtag()
+        {
+            using (FakeServer f = new FakeServer())
+            {
+                Environment.SetEnvironmentVariable("AC_TEST_API", f.Url + "latest");
+                Updater.ForgetLastCheck();
+                string body = Release(f.Url, "v1.5.0"), etag = "\"abc123\"";
+                int full = 0, notModified = 0;
+                f.Routes["/latest"] = ctx =>
+                {
+                    if (ctx.Request.Headers["If-None-Match"] == etag) { Interlocked.Increment(ref notModified); ctx.Response.StatusCode = 304; return true; }
+                    Interlocked.Increment(ref full);
+                    ctx.Response.AddHeader("ETag", etag);
+                    byte[] b = Encoding.UTF8.GetBytes(body); ctx.Response.OutputStream.Write(b, 0, b.Length); return true;
+                };
+                UpdateInfo a = Updater.Check(), b2 = Updater.Check(), c = Updater.Check();
+                Check("lighter checks: later checks ask 'anything new?' and get 'not modified'", full == 1 && notModified == 2, full + " full, " + notModified + " not modified");
+                Check("lighter checks: 'not modified' still reports the waiting update", a != null && b2 != null && c != null && c.Version == new Version(1, 5, 0));
+                etag = "\"changed\""; body = Release(f.Url, "v1.6.0");
+                UpdateInfo d = Updater.Check();
+                Check("lighter checks: a changed release is fetched in full", d != null && d.Version == new Version(1, 6, 0) && full == 2);
+                Updater.ForgetLastCheck();
+            }
         }
 
         static string Release(string url, string tag, bool exe = true, bool sha = true)

@@ -7,6 +7,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Reflection;
@@ -34,7 +35,7 @@ namespace AutoClicker
 #if UPDATE_TEST
         public const string Version = "0.9.0";       // test builds pretend to be old so they find an "update"
 #else
-        public const string Version = "1.0.2";       // bump this for every release; tag the GitHub release "v1.0.0" etc.
+        public const string Version = "1.1.0";       // bump this for every release; tag the GitHub release "v1.0.0" etc.
 #endif
         public const string Publisher = "JC Labs";
         // GitHub repo that hosts releases, as "owner/repo". Leave empty to turn update checks off.
@@ -67,7 +68,14 @@ namespace AutoClicker
             };
 
             try { Native.SetProcessDPIAware(); } catch { }
-            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) Theme.Scale = g.DpiX / 96f;
+            float scale;
+            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) scale = g.DpiX / 96f;
+#if DRYRUN || UPDATE_TEST
+            // Test builds can pretend to run at another display scale (125%, 150%, ...) to check the layout.
+            float ts;
+            if (float.TryParse(Environment.GetEnvironmentVariable("AC_TEST_SCALE"), NumberStyles.Float, CultureInfo.InvariantCulture, out ts) && ts >= 1 && ts <= 3) scale = ts;
+#endif
+            Theme.SetScale(scale);
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new MainForm());
@@ -102,12 +110,19 @@ namespace AutoClicker
         internal static string ExePathOverride = null;
         internal static Action<string, string> StartProcess = (file, args) => Process.Start(file, args);
         internal static int TimeoutMs = 20000;
+        internal static int FirstCheckMs = 3000;   // after opening
 #if UPDATE_TEST
         // Test builds can check every few seconds instead of every 4 hours.
         internal static int CheckEveryMs { get { int ms; return int.TryParse(Environment.GetEnvironmentVariable("AC_TEST_CHECK_MS"), out ms) && ms > 0 ? ms : 4 * 3600 * 1000; } }
 #else
         internal static int CheckEveryMs { get { return 4 * 3600 * 1000; } }
 #endif
+
+        // GitHub answers "304 Not Modified" (a few bytes, and free of its request limit) when the release
+        // hasn't changed since the last check, so later checks reuse the last answer.
+        static string lastEtag;
+        static UpdateInfo lastResult;
+        internal static void ForgetLastCheck() { lastEtag = null; lastResult = null; }
 
         static string ExePath { get { return ExePathOverride ?? Application.ExecutablePath; } }
         static string NewPath { get { return ExePath + ".new"; } }
@@ -151,12 +166,27 @@ namespace AutoClicker
         public static UpdateInfo Check()
         {
             if (!Enabled) return null;
-            string json;
+            string json, etag;
             using (WebClient wc = Client())
             {
                 wc.Headers[HttpRequestHeader.Accept] = "application/vnd.github+json";
-                json = wc.DownloadString(ReleaseApi);
+                if (lastEtag != null) wc.Headers[HttpRequestHeader.IfNoneMatch] = lastEtag;
+                try { json = wc.DownloadString(ReleaseApi); }
+                catch (WebException ex)
+                {
+                    HttpWebResponse hr = ex.Response as HttpWebResponse;
+                    if (hr != null && hr.StatusCode == HttpStatusCode.NotModified) return lastResult;
+                    throw;
+                }
+                etag = wc.ResponseHeaders != null ? wc.ResponseHeaders[HttpResponseHeader.ETag] : null;
             }
+            UpdateInfo result = Parse(json);
+            lastEtag = etag; lastResult = result;
+            return result;
+        }
+
+        static UpdateInfo Parse(string json)
+        {
             Dictionary<string, object> rel = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
             string tag = rel.ContainsKey("tag_name") ? rel["tag_name"] as string : null;
             Version v = ParseVersion(tag);
@@ -311,6 +341,9 @@ namespace AutoClicker
 
         public const uint LEFTDOWN = 0x02, LEFTUP = 0x04, RIGHTDOWN = 0x08, RIGHTUP = 0x10, MIDDLEDOWN = 0x20, MIDDLEUP = 0x40;
 
+        // TwinTap's own clicks carry this tag, so the emergency stop can tell them from the user's mouse.
+        public static readonly IntPtr Marker = (IntPtr)0x54775450;
+
         // One SendInput call per click (or per double click), so nothing can slip in between the presses.
         public static void Click(uint down, uint up, bool dbl)
         {
@@ -318,10 +351,29 @@ namespace AutoClicker
             return; // test builds never touch the real mouse
 #else
             INPUT[] inp = new INPUT[dbl ? 4 : 2];
-            for (int i = 0; i < inp.Length; i++) { inp[i].type = 0; inp[i].mi.dwFlags = i % 2 == 0 ? down : up; }
+            for (int i = 0; i < inp.Length; i++) { inp[i].type = 0; inp[i].mi.dwFlags = i % 2 == 0 ? down : up; inp[i].mi.dwExtraInfo = Marker; }
             SendInput((uint)inp.Length, inp, Marshal.SizeOf(typeof(INPUT)));
 #endif
         }
+
+        // A single press or release, for clicks that hold the button down for a while.
+        public static void Press(uint flag)
+        {
+#if !DRYRUN
+            INPUT[] inp = new INPUT[1];
+            inp[0].mi.dwFlags = flag; inp[0].mi.dwExtraInfo = Marker;
+            SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
+#endif
+        }
+
+        [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+        [StructLayout(LayoutKind.Sequential)] public struct MSLLHOOKSTRUCT { public POINT pt; public uint mouseData, flags, time; public IntPtr dwExtraInfo; }
+        public delegate IntPtr HookProc(int code, IntPtr w, IntPtr l);
+        [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr SetWindowsHookEx(int id, HookProc proc, IntPtr mod, uint thread);
+        [DllImport("user32.dll")] public static extern bool UnhookWindowsHookEx(IntPtr hook);
+        [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")] public static extern bool GetPhysicalCursorPos(out POINT p);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string name);
 
         public static void MoveTo(int x, int y)
         {
@@ -351,11 +403,14 @@ namespace AutoClicker
     // ===================================================================== click engine
     class ClickSettings
     {
-        public long Interval = 100;     // ms between clicks
+        public double Interval = 100;   // ms between clicks (fractional for "clicks per second", e.g. 3/s = 333.3 ms)
         public int Random;              // ± ms of random variation
         public uint Down = Native.LEFTDOWN, Up = Native.LEFTUP;
         public bool Double;
-        public long MaxClicks = -1;     // -1: until stopped
+        public int HoldMs;              // 0: press and release at once; otherwise keep the button down this long
+        public long MaxClicks = -1;     // -1: no click limit
+        public long MaxMs = -1;         // -1: no time limit; otherwise stop this long after the first click
+        public int StartDelayMs;        // wait this long before the first click
         public bool FixedPos;
         public int X, Y;
     }
@@ -378,6 +433,7 @@ namespace AutoClicker
 
         public Action<int, int> MoveTo = Native.MoveTo;
         public Action<uint, uint, bool> Click = Native.Click;
+        public Action<uint> Press = Native.Press;
         public Action<bool> Throttle = Native.KeepTimersAccurate;
         public event Action<long> Progress;            // count, about every 50 ms (worker thread)
         public event Action<long, long> Stopped;       // run id, final count, once per run (worker thread)
@@ -428,31 +484,54 @@ namespace AutoClicker
 
         void Loop(Run r, ClickSettings s)
         {
-            long minDelay = Math.Max(1, s.Interval - s.Random);
-            // The 1 ms timer costs battery, so only ask for it when clicks are less than a second apart.
-            bool fine = minDelay < 1000;
+            double minDelay = Math.Max(1, s.Interval - s.Random);
+            // The 1 ms timer costs battery, so only ask for it when clicks (or holds) are less than a second apart.
+            bool fine = minDelay < 1000 || (s.HoldMs > 0 && s.HoldMs < 1000);
             if (fine) Native.timeBeginPeriod(1);
             Throttle(true);
             Random rng = new Random();
             Stopwatch sw = Stopwatch.StartNew();
-            long lastReport = 0, next = 0;
+            long lastReport = 0;
+            double next = s.StartDelayMs;                                    // when the next click is due
+            double end = s.MaxMs > 0 ? s.StartDelayMs + s.MaxMs : double.MaxValue;
             try
             {
+                if (s.StartDelayMs > 0 && stop.WaitOne(s.StartDelayMs)) return;   // stopped during the countdown
                 while (true)
                 {
+                    if (sw.Elapsed.TotalMilliseconds >= end - 1) break;       // time's up (waits can end up to 1 ms early, see below)
                     if (s.FixedPos) MoveTo(s.X, s.Y);
-                    Click(s.Down, s.Up, s.Double);
+                    bool stopped = false;
+                    if (s.HoldMs <= 0) Click(s.Down, s.Up, s.Double);
+                    else
+                    {
+                        for (int k = 0; k < (s.Double ? 2 : 1) && !stopped; k++)
+                        {
+                            Press(s.Down);
+                            try { stopped = stop.WaitOne(s.HoldMs); }
+                            finally { Press(s.Up); }                         // never leave the button held down
+                        }
+                    }
                     long c = Interlocked.Increment(ref r.Count);
 
                     if (sw.ElapsedMilliseconds - lastReport >= 50) { lastReport = sw.ElapsedMilliseconds; if (Progress != null) Progress(c); }
+                    if (stopped) break;
                     if (s.MaxClicks > 0 && c >= s.MaxClicks) break;
 
-                    long delay = s.Interval;
+                    double delay = s.Interval;
                     if (s.Random > 0) delay = Math.Max(1, s.Interval + rng.Next(-s.Random, s.Random + 1));
                     next += delay;
-                    long wait = next - sw.ElapsedMilliseconds;
-                    if (wait < 0) { next = sw.ElapsedMilliseconds; wait = 0; } // fell behind: carry on, don't burst to catch up
-                    if (stop.WaitOne((int)Math.Min(wait, int.MaxValue))) break;
+                    if (next < sw.Elapsed.TotalMilliseconds) next = sw.Elapsed.TotalMilliseconds; // fell behind: carry on, don't burst to catch up
+                    // Wait for the next click (or the end of a timed run). Windows' 1 ms timer can wake a fraction
+                    // of a millisecond early; treating that as on time (rather than sleeping a whole extra tick)
+                    // is what keeps 1 ms clicking at a full 1,000 a second. A long wait that wakes early waits again.
+                    while (true)
+                    {
+                        double left = Math.Min(next, end) - sw.Elapsed.TotalMilliseconds;
+                        if (left < 1) break;
+                        if (stop.WaitOne((int)Math.Min(left, int.MaxValue))) { stopped = true; break; }
+                    }
+                    if (stopped) break;
                 }
             }
             finally
@@ -462,6 +541,86 @@ namespace AutoClicker
                 lock (gate) { if (current == r) current = null; }
                 if (Stopped != null) Stopped(r.Id, Interlocked.Read(ref r.Count));
             }
+        }
+    }
+
+    // ===================================================================== emergency stop
+    // Pushing the mouse into a corner of the screen stops clicking. In "Fixed spot" mode TwinTap keeps
+    // putting the cursor back, so this follows where the user's mouse *would* be: every real mouse move
+    // (TwinTap's own input is tagged and ignored) moves a virtual pointer, held inside the screens like the
+    // real one. Only outer corners count, not the places where two monitors meet.
+    class CornerGuard : IDisposable
+    {
+        public const int Zone = 3;   // pixels from each edge
+        readonly Native.HookProc proc;
+        readonly Rectangle[] screens;
+        IntPtr hook;
+        Point vp;
+        bool fired;
+        public event Action Hit;     // once, on the thread that created the guard
+
+        public CornerGuard()
+        {
+            screens = Array.ConvertAll(Screen.AllScreens, x => x.Bounds);
+            Native.POINT c;
+            vp = Native.GetPhysicalCursorPos(out c) ? new Point(c.X, c.Y) : Cursor.Position;
+            proc = OnHook;
+            hook = Native.SetWindowsHookEx(14 /*WH_MOUSE_LL*/, proc, Native.GetModuleHandle(null), 0);
+        }
+
+        IntPtr OnHook(int code, IntPtr w, IntPtr l)
+        {
+            if (code >= 0 && w.ToInt32() == 0x0200 /*WM_MOUSEMOVE*/ && !fired)
+            {
+                Native.MSLLHOOKSTRUCT m = (Native.MSLLHOOKSTRUCT)Marshal.PtrToStructure(l, typeof(Native.MSLLHOOKSTRUCT));
+                if (m.dwExtraInfo != Native.Marker)
+                {
+                    Native.POINT c;
+                    Point cur = Native.GetPhysicalCursorPos(out c) ? new Point(c.X, c.Y) : vp;
+                    vp = Track(vp, cur, new Point(m.pt.X, m.pt.Y), screens);
+                    if (InCorner(vp, screens)) { fired = true; if (Hit != null) Hit(); }
+                }
+            }
+            return Native.CallNextHookEx(hook, code, w, l);
+        }
+
+        // The virtual pointer moves by however far this mouse move takes the real cursor, and stays on a screen.
+        public static Point Track(Point vp, Point cursor, Point target, Rectangle[] screens)
+        {
+            Point n = new Point(vp.X + target.X - cursor.X, vp.Y + target.Y - cursor.Y);
+            foreach (Rectangle r in screens) if (r.Contains(n)) return n;
+            Point best = n; long bestD = long.MaxValue;
+            foreach (Rectangle r in screens)
+            {
+                Point q = new Point(Math.Max(r.Left, Math.Min(r.Right - 1, n.X)), Math.Max(r.Top, Math.Min(r.Bottom - 1, n.Y)));
+                long d = (long)(q.X - n.X) * (q.X - n.X) + (long)(q.Y - n.Y) * (q.Y - n.Y);
+                if (d < bestD) { bestD = d; best = q; }
+            }
+            return best;
+        }
+
+        // True when p sits in a corner of a screen with no other screen beyond either of its two edges.
+        public static bool InCorner(Point p, Rectangle[] screens)
+        {
+            foreach (Rectangle r in screens)
+            {
+                if (!r.Contains(p)) continue;
+                bool left = p.X - r.Left < Zone, right = r.Right - 1 - p.X < Zone;
+                bool top = p.Y - r.Top < Zone, bottom = r.Bottom - 1 - p.Y < Zone;
+                if (!(left || right) || !(top || bottom)) continue;
+                int cx = left ? r.Left : r.Right - 1, cy = top ? r.Top : r.Bottom - 1;
+                int dx = left ? -1 : 1, dy = top ? -1 : 1;
+                bool blocked = false;
+                foreach (Rectangle o in screens)
+                    if (o.Contains(cx + dx, p.Y) || o.Contains(p.X, cy + dy)) blocked = true;
+                if (!blocked) return true;
+            }
+            return false;
+        }
+
+        public void Dispose()
+        {
+            if (hook != IntPtr.Zero) { Native.UnhookWindowsHookEx(hook); hook = IntPtr.Zero; }
         }
     }
 
@@ -478,12 +637,22 @@ namespace AutoClicker
         public static float Scale = 1f;
         public static int S(float v) { return (int)Math.Round(v * Scale); }
 
-        public static readonly Font Body = new Font("Segoe UI", 9.5f);
-        public static readonly Font Small = new Font("Segoe UI", 8.5f);
-        public static readonly Font HeaderFont = new Font("Segoe UI", 8f, FontStyle.Bold);
-        public static readonly Font TitleFont = new Font("Segoe UI Semibold", 9.5f);
-        public static readonly Font ButtonFont = new Font("Segoe UI Semibold", 9.5f);
-        public static readonly Font BigButtonFont = new Font("Segoe UI Semibold", 11f);
+        public static Font Body, Small, HeaderFont, TitleFont, ButtonFont, BigButtonFont;
+        static Theme() { MakeFonts(); }
+
+        // Text is sized in pixels from Scale, like the layout, so the whole window follows the display scale
+        // together (and test builds can try other scales). At the real scale this matches point sizes exactly.
+        public static void SetScale(float scale) { Scale = scale; MakeFonts(); }
+        static Font F(string name, float pt, FontStyle style) { return new Font(name, pt * 96f / 72f * Scale, style, GraphicsUnit.Pixel); }
+        static void MakeFonts()
+        {
+            Body = F("Segoe UI", 9.5f, FontStyle.Regular);
+            Small = F("Segoe UI", 8.5f, FontStyle.Regular);
+            HeaderFont = F("Segoe UI", 8f, FontStyle.Bold);
+            TitleFont = F("Segoe UI Semibold", 9.5f, FontStyle.Regular);
+            ButtonFont = F("Segoe UI Semibold", 9.5f, FontStyle.Regular);
+            BigButtonFont = F("Segoe UI Semibold", 11f, FontStyle.Regular);
+        }
 
         static Color C(int rgb) { return Color.FromArgb(255, (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255); }
 
@@ -576,7 +745,13 @@ namespace AutoClicker
             SetStyle(ControlStyles.Selectable, false); TabStop = false;
             AccessibleRole = AccessibleRole.Grouping; AccessibleName = header;
         }
-        public void AddCaption(string text, int x, int y) { captions.Add(new KeyValuePair<string, Point>(text, new Point(Theme.S(x), Theme.S(y)))); }
+        List<KeyValuePair<string, Rectangle>> notes = new List<KeyValuePair<string, Rectangle>>();
+        public int AddCaption(string text, int x, int y) { captions.Add(new KeyValuePair<string, Point>(text, new Point(Theme.S(x), Theme.S(y)))); return captions.Count - 1; }
+        public void SetCaption(int i, string text) { if (captions[i].Key == text) return; captions[i] = new KeyValuePair<string, Point>(text, captions[i].Value); Invalidate(); }
+        // A small wrapped note, e.g. a tip.
+        public void AddNote(string text, int x, int y, int w, int h) { notes.Add(new KeyValuePair<string, Rectangle>(text, new Rectangle(Theme.S(x), Theme.S(y), Theme.S(w), Theme.S(h)))); }
+        internal IEnumerable<KeyValuePair<string, Point>> Captions { get { return captions; } }
+        internal IEnumerable<KeyValuePair<string, Rectangle>> Notes { get { return notes; } }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -587,6 +762,8 @@ namespace AutoClicker
                 TextRenderer.DrawText(g, Header.ToUpperInvariant(), Theme.HeaderFont, new Point(Theme.S(16), Theme.S(12)), Theme.Header);
             foreach (KeyValuePair<string, Point> c in captions)
                 TextRenderer.DrawText(g, c.Key, Theme.Small, c.Value, Theme.Muted);
+            foreach (KeyValuePair<string, Rectangle> n in notes)
+                TextRenderer.DrawText(g, n.Key, Theme.Small, n.Value, Theme.Muted, TextFormatFlags.WordBreak | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
         }
     }
 
@@ -650,6 +827,8 @@ namespace AutoClicker
 
         public Segmented(params string[] items) { this.items = items; Cursor = Cursors.Hand; AccessibleRole = AccessibleRole.List; }
         public string SelectedText { get { return items[sel]; } }
+        internal string[] Items { get { return items; } }
+        internal Rectangle ItemRect(int i) { return SegRect(i); }
         protected override AccessibleObject CreateAccessibilityInstance() { return new Acc(this); }
         class Acc : ControlAccessibleObject
         {
@@ -1079,8 +1258,17 @@ namespace AutoClicker
         const int HOTKEY_ID = 1;
         const int WM_HOTKEY = 0x0312;
 
-        NumInput inH, inM, inS, inMs, inRand, inTimes, inX, inY;
-        Segmented segButton, segType, segRepeat, segPos;
+        NumInput inH, inM, inS, inMs, inRand, inCps, inHold, inTimes, inMin, inSec, inX, inY, inDelay;
+        Segmented segSpeed, segButton, segType, segRepeat, segPos;
+        Card cInterval, cRep;
+        int[] capInterval = new int[4];
+        int capCps, capTimes, capMin, capSec;
+        static readonly string[] IntervalCaps = { "Hours", "Minutes", "Seconds", "Milliseconds" };
+        CornerGuard guard;
+        bool cornerStop;
+        System.Windows.Forms.Timer countdown;
+        Stopwatch runClock;
+        int runDelayMs;
         RoundButton btnStart, btnStop, btnPick, btnHotkey;
         StatusPill status;
         bool useRegion;
@@ -1118,7 +1306,7 @@ namespace AutoClicker
             Font = Theme.Body;
             KeyPreview = true;
             DoubleBuffered = true;
-            ClientSize = new Size(S(480), S(612));
+            ClientSize = new Size(S(480), S(672));
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
             title = new TitleBar(this);
@@ -1129,9 +1317,12 @@ namespace AutoClicker
             clicker.Stopped += (id, c) => { try { BeginInvoke((MethodInvoker)delegate { OnStopped(id, c); }); } catch { } };
             title.VersionClick += delegate { CheckForUpdates(true); };
 
-            // ---- Interval
-            Card cInterval = new Card("Click interval");
+            // ---- Speed: an interval, or clicks per second
+            cInterval = new Card("Click speed");
             Place(this, cInterval, 12, 48, 456, 100);
+            segSpeed = new Segmented("Interval", "Per second") { AccessibleName = "Set speed by" };
+            Place(cInterval, segSpeed, 270, 6, 170, 24);
+            segSpeed.SelectedChanged += delegate { UpdateModes(); };
             string[] caps = { "Hours", "Minutes", "Seconds", "Milliseconds", "Random ± ms" };
             NumInput[] ins = new NumInput[5];
             long[] maxes = { 99, 59, 59, 999, 100000 };
@@ -1139,34 +1330,51 @@ namespace AutoClicker
             for (int i = 0; i < 5; i++)
             {
                 int x = 16 + i * 87;
-                cInterval.AddCaption(caps[i], x, 34);
+                int ci = cInterval.AddCaption(caps[i], x, 34);
+                if (i < 4) capInterval[i] = ci;
                 ins[i] = new NumInput(0, maxes[i], defs[i], null);
                 ins[i].SetName(caps[i]);
                 Place(cInterval, ins[i], x, 54, 76, 32);
             }
             inH = ins[0]; inM = ins[1]; inS = ins[2]; inMs = ins[3]; inRand = ins[4];
+            capCps = cInterval.AddCaption("", 16, 34);
+            inCps = new NumInput(1, 1000, 10, null);
+            inCps.SetName("Clicks per second");
+            Place(cInterval, inCps, 16, 54, 163, 32);
 
             // ---- Options
             Card cOpt = new Card("Click options");
             Place(this, cOpt, 12, 160, 456, 100);
             cOpt.AddCaption("Mouse button", 16, 34);
-            cOpt.AddCaption("Click type", 280, 34);
+            cOpt.AddCaption("Click type", 218, 34);
+            cOpt.AddCaption("Hold (ms)", 350, 34);
             segButton = new Segmented("Left", "Right", "Middle") { AccessibleName = "Mouse button" };
             segType = new Segmented("Single", "Double") { AccessibleName = "Click type" };
-            Place(cOpt, segButton, 16, 54, 250, 34);
-            Place(cOpt, segType, 280, 54, 160, 34);
+            inHold = new NumInput(0, 5000, 0, null);
+            inHold.SetName("Hold each click, in milliseconds");
+            Place(cOpt, segButton, 16, 54, 190, 34);
+            Place(cOpt, segType, 218, 54, 120, 34);
+            Place(cOpt, inHold, 350, 54, 90, 34);
 
             // ---- Repeat
-            Card cRep = new Card("Repeat");
+            cRep = new Card("Repeat");
             Place(this, cRep, 12, 272, 456, 100);
             cRep.AddCaption("Mode", 16, 34);
-            cRep.AddCaption("Number of clicks", 280, 34);
-            segRepeat = new Segmented("Until stopped", "Fixed count") { AccessibleName = "Repeat" };
+            capTimes = cRep.AddCaption("Number of clicks", 322, 34);
+            capMin = cRep.AddCaption("", 322, 34);
+            capSec = cRep.AddCaption("", 384, 34);
+            segRepeat = new Segmented("Until stopped", "Count", "Time") { AccessibleName = "Repeat" };
             inTimes = new NumInput(1, 100000000, 100, null);
             inTimes.SetName("Number of clicks");
-            Place(cRep, segRepeat, 16, 54, 250, 34);
-            Place(cRep, inTimes, 280, 54, 160, 34);
-            segRepeat.SelectedChanged += delegate { UpdateRepeatLock(); };
+            inMin = new NumInput(0, 999, 1, null);
+            inMin.SetName("Stop after, minutes");
+            inSec = new NumInput(0, 59, 0, null);
+            inSec.SetName("Stop after, seconds");
+            Place(cRep, segRepeat, 16, 54, 296, 34);
+            Place(cRep, inTimes, 322, 54, 118, 34);
+            Place(cRep, inMin, 322, 54, 56, 34);
+            Place(cRep, inSec, 384, 54, 56, 34);
+            segRepeat.SelectedChanged += delegate { UpdateModes(); };
 
             // ---- Position
             Card cPos = new Card("Cursor position");
@@ -1184,17 +1392,26 @@ namespace AutoClicker
             Place(cPos, inY, 376, 54, 64, 34);
             btnPick.Click += delegate { PickLocation(); };
 
+            // ---- Start delay and the emergency stop tip
+            Card cStart = new Card(null) { AccessibleName = "Start delay" };
+            Place(this, cStart, 12, 496, 456, 48);
+            cStart.AddCaption("Start delay (sec)", 16, 15);
+            inDelay = new NumInput(0, 60, 0, null);
+            inDelay.SetName("Start delay in seconds");
+            Place(cStart, inDelay, 120, 8, 60, 32);
+            cStart.AddNote("Emergency stop: push the mouse into any corner of the screen.", 196, 6, 244, 36);
+
             // ---- Start / Stop
             btnStart = new RoundButton("", Theme.Accent, Theme.AccentHover, Theme.AccentDown) { TextFont = Theme.BigButtonFont, Radius = 8 };
             btnStop = new RoundButton("", Theme.Red, Theme.RedHover, Theme.RedDown) { TextFont = Theme.BigButtonFont, Radius = 8, Enabled = false };
-            Place(this, btnStart, 12, 496, 222, 44);
-            Place(this, btnStop, 246, 496, 222, 44);
+            Place(this, btnStart, 12, 556, 222, 44);
+            Place(this, btnStop, 246, 556, 222, 44);
             btnStart.Click += delegate { StartClicking(); };
             btnStop.Click += delegate { StopClicking(); };
 
             // ---- Footer
             Card cFoot = new Card(null) { AccessibleName = "Hotkey and status" };
-            Place(this, cFoot, 12, 552, 456, 48);
+            Place(this, cFoot, 12, 612, 456, 48);
             cFoot.AddCaption("Start / stop hotkey", 16, 15);
             btnHotkey = new RoundButton("F6", Theme.Grey, Theme.GreyHover, Theme.GreyDown) { AccessibleName = "Change start / stop hotkey" };
             status = new StatusPill();
@@ -1203,8 +1420,16 @@ namespace AutoClicker
             btnHotkey.Click += delegate { BeginHotkeyCapture(); };
             status.Set("Stopped", Theme.Muted);
 
-            UpdateRepeatLock();
+            UpdateModes();
             UpdateButtonText();
+        }
+
+        // Centre on the screen with the mouse, but never with the title bar off the top (tall at 175%+ on small screens).
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+            Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+            Location = new Point(wa.X + Math.Max(0, (wa.Width - Width) / 2), wa.Y + Math.Max(0, (wa.Height - Height) / 2));
         }
 
         void Place(Control parent, Control c, int x, int y, int w, int h)
@@ -1217,7 +1442,10 @@ namespace AutoClicker
         {
             base.OnShown(e);
             ActiveControl = null;
-            CheckForUpdates(false);
+            // The first check waits a moment, so it never competes with TwinTap opening.
+            System.Windows.Forms.Timer first = new System.Windows.Forms.Timer { Interval = Updater.FirstCheckMs };
+            first.Tick += delegate { first.Stop(); first.Dispose(); CheckForUpdates(false); };
+            first.Start();
             // Long-running copies look again every few hours.
             updateTimer = new System.Windows.Forms.Timer { Interval = Updater.CheckEveryMs };
             updateTimer.Tick += delegate { if (readyUpdate == null) CheckForUpdates(false); };
@@ -1309,6 +1537,10 @@ namespace AutoClicker
             base.OnHandleCreated(e);
             // Windows 11: native rounded corners + dark border. Fallback (Win10): clip to a rounded region.
             int pref = 2; // DWMWCP_ROUND
+#if DRYRUN || UPDATE_TEST
+            // Test builds can draw the Windows 10 way (no native rounded corners) to check that path.
+            if (Environment.GetEnvironmentVariable("AC_TEST_WIN10") == "1") { useRegion = true; ApplyRegion(); RegisterCurrentHotkey(true); return; }
+#endif
             useRegion = Native.DwmSetWindowAttribute(Handle, 33, ref pref, 4) != 0;
             int border = 0x00221F1E; // COLORREF (BGR) of #1E1F22
             Native.DwmSetWindowAttribute(Handle, 34, ref border, 4);
@@ -1424,21 +1656,39 @@ namespace AutoClicker
         }
 
         // ---------------------------------------------------------- clicking
-        void UpdateRepeatLock() { inTimes.Locked = running || segRepeat.SelectedIndex == 0; }
+        // Shows the boxes for the chosen speed and repeat modes.
+        void UpdateModes()
+        {
+            bool perSec = segSpeed.SelectedIndex == 1;
+            foreach (NumInput n in new[] { inH, inM, inS, inMs }) n.Visible = !perSec;
+            for (int i = 0; i < 4; i++) cInterval.SetCaption(capInterval[i], perSec ? "" : IntervalCaps[i]);
+            inCps.Visible = perSec;
+            cInterval.SetCaption(capCps, perSec ? "Clicks per second" : "");
+
+            bool timed = segRepeat.SelectedIndex == 2;
+            inTimes.Visible = !timed;
+            inMin.Visible = inSec.Visible = timed;
+            cRep.SetCaption(capTimes, timed ? "" : "Number of clicks");
+            cRep.SetCaption(capMin, timed ? "Minutes" : "");
+            cRep.SetCaption(capSec, timed ? "Seconds" : "");
+            inTimes.Locked = running || segRepeat.SelectedIndex == 0;
+        }
 
         void SetInputsEnabled(bool en)
         {
-            foreach (Segmented s in new[] { segButton, segType, segRepeat, segPos }) s.Enabled = en;
-            foreach (NumInput n in new[] { inH, inM, inS, inMs, inRand, inX, inY }) n.Locked = !en;
+            foreach (Segmented s in new[] { segSpeed, segButton, segType, segRepeat, segPos }) s.Enabled = en;
+            foreach (NumInput n in new[] { inH, inM, inS, inMs, inRand, inCps, inHold, inMin, inSec, inX, inY, inDelay }) n.Locked = !en;
             btnPick.Enabled = btnHotkey.Enabled = btnStart.Enabled = en;
             btnStop.Enabled = !en;
-            UpdateRepeatLock();
+            UpdateModes();
         }
 
         ClickSettings ReadSettings()
         {
             ClickSettings s = new ClickSettings();
-            s.Interval = Math.Max(1, inH.Value * 3600000L + inM.Value * 60000L + inS.Value * 1000L + inMs.Value);
+            if (segSpeed.SelectedIndex == 1) s.Interval = 1000.0 / Math.Max(1, inCps.Value);
+            else s.Interval = Math.Max(1, inH.Value * 3600000L + inM.Value * 60000L + inS.Value * 1000L + inMs.Value);
+            s.HoldMs = (int)inHold.Value;
             s.Random = (int)inRand.Value;
             switch (segButton.SelectedIndex)
             {
@@ -1448,6 +1698,8 @@ namespace AutoClicker
             }
             s.Double = segType.SelectedIndex == 1;
             s.MaxClicks = segRepeat.SelectedIndex == 1 ? inTimes.Value : -1;
+            s.MaxMs = segRepeat.SelectedIndex == 2 ? Math.Max(1000, (inMin.Value * 60 + inSec.Value) * 1000) : -1;   // at least 1 second
+            s.StartDelayMs = (int)inDelay.Value * 1000;
             s.FixedPos = segPos.SelectedIndex == 1;
             s.X = (int)inX.Value; s.Y = (int)inY.Value;
             return s;
@@ -1456,13 +1708,34 @@ namespace AutoClicker
         void StartClicking()
         {
             if (running || capturingHotkey || clicker.Running) return;
-            long id = clicker.Start(ReadSettings());
+            ClickSettings s = ReadSettings();
+            long id = clicker.Start(s);
             if (id < 0) return;
             runId = id;
             ActiveControl = null;
             SetInputsEnabled(false);
-            status.Set("Running", Theme.Green);
+            cornerStop = false;
+            guard = new CornerGuard();
+            guard.Hit += delegate { try { BeginInvoke((MethodInvoker)delegate { if (running) { cornerStop = true; StopClicking(); } }); } catch { } };
+            runDelayMs = s.StartDelayMs; runClock = Stopwatch.StartNew();
+            if (runDelayMs > 0)
+            {
+                ShowCountdown();
+                countdown = new System.Windows.Forms.Timer { Interval = 100 };
+                countdown.Tick += delegate { ShowCountdown(); };
+                countdown.Start();
+            }
+            else status.Set("Running", Theme.Green);
         }
+
+        void ShowCountdown()
+        {
+            if (!running || countdown == null && runDelayMs <= 0) return;
+            long left = runDelayMs - runClock.ElapsedMilliseconds;
+            if (left > 0) status.Set("Starting in " + (left + 999) / 1000 + "…", Theme.Accent);
+            else { EndCountdown(); if (clicker.Count == 0) status.Set("Running", Theme.Green); }
+        }
+        void EndCountdown() { if (countdown != null) { countdown.Stop(); countdown.Dispose(); countdown = null; } }
 
         void StopClicking() { clicker.Stop(); }
 
@@ -1470,13 +1743,16 @@ namespace AutoClicker
         {
             if (id != runId) return; // an older run finishing after a newer one started
             runId = -1;
+            EndCountdown();
+            if (guard != null) { guard.Dispose(); guard = null; }
             SetInputsEnabled(true);
-            status.Set("Stopped  ·  " + count.ToString("N0") + " clicks", Theme.Muted);
+            status.Set((cornerStop ? "Corner stop" : "Stopped") + "  ·  " + count.ToString("N0") + " clicks", Theme.Muted);
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             StopClicking();
+            if (guard != null) { guard.Dispose(); guard = null; }
             Native.UnregisterHotKey(Handle, HOTKEY_ID);
             if (updateTimer != null) updateTimer.Stop();
             // A downloaded update goes in now, quietly, so the next start is the new version.

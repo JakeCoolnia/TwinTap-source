@@ -40,7 +40,7 @@ function Set-Choice($p, $name, $v) { $h = Field $p $name; [TT]::AccSet($h, $v) }
 function Dialogs($p) { @([TT]::TopWindows($p.Id) | Where-Object { [TT]::ClassOf($_) -eq '#32770' }) }
 function Close-Dialogs($p) { foreach ($d in (Dialogs $p)) { [void][TT]::PostMessage($d, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }; Start-Sleep -Milliseconds 300 }
 function Dialog-Text($d) { (@([TT]::Children($d) | ForEach-Object { [TT]::Text($_) }) -join ' ').Trim() }
-function Wait-Stopped($p, $sec = 30) { $t = Get-Date; while (((Get-Date) - $t).TotalSeconds -lt $sec) { if ([TT]::Status($p.MainWindowHandle) -like 'Stopped*') { return $true }; Start-Sleep -Milliseconds 100 }; return $false }
+function Wait-Stopped($p, $sec = 30) { $t = Get-Date; while (((Get-Date) - $t).TotalSeconds -lt $sec) { $st = [TT]::Status($p.MainWindowHandle); if ($st -like 'Stopped*' -or $st -like 'Corner stop*') { return $true }; Start-Sleep -Milliseconds 100 }; return $false }
 function Shot($p, $name) {
   $r = New-Object System.Drawing.Rectangle 0, 0, 1, 1
   $wr = [System.Windows.Forms.Control]::FromHandle($p.MainWindowHandle)
@@ -85,7 +85,7 @@ Check 'Privacy: writes no files anywhere (settings, logs, caches)' ($new.Count -
 $tx = 300; $ty = 300; [Target]::Open($tx, $ty, 300, 300); $cx = $tx + 150; $cy = $ty + 150
 $p = Start-TT
 Set-Field $p 'Milliseconds' 5
-Set-Choice $p 'Repeat' 'Fixed count'; Set-Field $p 'Number of clicks' 200
+Set-Choice $p 'Repeat' 'Count'; Set-Field $p 'Number of clicks' 200
 Set-Choice $p 'Click at' 'Fixed spot'; Set-Field $p 'Fixed spot X' $cx; Set-Field $p 'Fixed spot Y' $cy
 [Target]::Reset(); [TT]::Hotkey($p.MainWindowHandle); $ok = Wait-Stopped $p; Start-Sleep -Milliseconds 300
 $c = [Target]::Counts() -split ','
@@ -108,8 +108,69 @@ Set-Choice $p 'Mouse button' 'Left'; Set-Choice $p 'Repeat' 'Until stopped'; Set
 $n = [int](([Target]::Counts() -split ',')[0])
 Check 'Real clicks: every 2 ms for 5 s while minimised keeps pace' ($n -ge 2250 -and $n -le 2560) "$n clicks (2,500 expected)"
 [TT]::ShowWindow($p.MainWindowHandle, 9) | Out-Null
+
+# ---------------------------------------------------------------- 2b. new in 1.1, with real clicks
+Set-Choice $p 'Repeat' 'Time'; Set-Field $p 'Stop after, minutes' 0; Set-Field $p 'Stop after, seconds' 3; Set-Field $p 'Milliseconds' 100
+$sw = [Diagnostics.Stopwatch]::StartNew(); [Target]::Reset(); [TT]::Hotkey($p.MainWindowHandle); $ok = Wait-Stopped $p 10; $ms = $sw.ElapsedMilliseconds; Start-Sleep -Milliseconds 300
+$n = [int](([Target]::Counts() -split ',')[0])
+Check 'Time limit: 3 s at 100 ms is 30 clicks, then it stops by itself' ($ok -and $n -ge 29 -and $n -le 31 -and $ms -lt 4000) "$n clicks, stopped after $ms ms"
+
+Set-Choice $p 'Set speed by' 'Per second'; Set-Field $p 'Clicks per second' 20
+[Target]::Reset(); [TT]::Hotkey($p.MainWindowHandle); $ok = Wait-Stopped $p 10; Start-Sleep -Milliseconds 300
+$n = [int](([Target]::Counts() -split ',')[0])
+$f = Shot $p 'per-second'; $v = Compare-Shot $f 'per-second'
+Check 'Per second: 20 a second for 3 s is 60 clicks' ($ok -and $n -ge 59 -and $n -le 61) "$n clicks"
+Check 'Looks right: "Per second" and "Time" modes match the reference picture' $v[0] $v[1]
+Set-Choice $p 'Set speed by' 'Interval'
+
+Set-Choice $p 'Repeat' 'Count'; Set-Field $p 'Number of clicks' 5; Set-Field $p 'Milliseconds' 10; Set-Field $p 'Start delay in seconds' 2
+$sw = [Diagnostics.Stopwatch]::StartNew(); [Target]::Reset(); [TT]::Hotkey($p.MainWindowHandle); Start-Sleep -Milliseconds 900
+$mid = [TT]::Status($p.MainWindowHandle); $midN = [int](([Target]::Counts() -split ',')[0])
+$ok = Wait-Stopped $p 10; $ms = $sw.ElapsedMilliseconds; Start-Sleep -Milliseconds 300
+$n = [int](([Target]::Counts() -split ',')[0])
+Check 'Start delay: counts down, then clicks' ($mid -like 'Starting in 2*' -and $midN -eq 0 -and $ok -and $n -eq 5 -and $ms -ge 2000) "at 0.9 s '$mid' with $midN clicks; then $n clicks, done after $ms ms"
+Set-Field $p 'Start delay in seconds' 0
+
+Set-Field $p 'Number of clicks' 3; Set-Field $p 'Milliseconds' 600; Set-Field $p 'Hold each click, in milliseconds' 250
+[Target]::Reset(); [TT]::Hotkey($p.MainWindowHandle); $ok = Wait-Stopped $p 10; Start-Sleep -Milliseconds 300
+$holds = @([Target]::HoldTimes() -split ',' | Where-Object { $_ } | ForEach-Object { [int]$_ })
+Check 'Hold: each click keeps the button down about 250 ms' ($ok -and $holds.Count -eq 3 -and @($holds | Where-Object { $_ -lt 240 -or $_ -gt 300 }).Count -eq 0) "held $($holds -join ', ') ms"
+Set-Field $p 'Hold each click, in milliseconds' 0
+
+# Emergency stop: shoving the mouse into a corner stops clicking, even in fixed-spot mode
+Set-Choice $p 'Repeat' 'Until stopped'; Set-Field $p 'Milliseconds' 2
+[Target]::Reset(); [TT]::Hotkey($p.MainWindowHandle); Start-Sleep 1
+for ($k = 0; $k -lt 6; $k++) { [Input]::Move(-3000, -3000) }
+$ok = Wait-Stopped $p 3; $st = [TT]::Status($p.MainWindowHandle)
+Check 'Emergency stop: pushing the mouse into a corner stops fixed-spot clicking' ($ok -and $st -like 'Corner stop*') "'$st'"
+if ([TT]::Status($p.MainWindowHandle) -like 'Running*') { [TT]::Hotkey($p.MainWindowHandle); [void](Wait-Stopped $p 3) }
+
+Set-Choice $p 'Click at' 'Cursor'; Set-Field $p 'Milliseconds' 50
+[Input]::Click($cx, $cy); [TT]::Hotkey($p.MainWindowHandle); Start-Sleep 1
+for ($k = 0; $k -lt 6; $k++) { [Input]::Move(3000, 3000) }
+$ok = Wait-Stopped $p 3; $st = [TT]::Status($p.MainWindowHandle)
+Check 'Emergency stop: works in cursor mode too (bottom-right corner)' ($ok -and $st -like 'Corner stop*') "'$st'"
+if ([TT]::Status($p.MainWindowHandle) -like 'Running*') { [TT]::Hotkey($p.MainWindowHandle); [void](Wait-Stopped $p 3) }
+
+Set-Choice $p 'Click at' 'Fixed spot'; Set-Field $p 'Fixed spot X' 1; Set-Field $p 'Fixed spot Y' 1; Set-Field $p 'Milliseconds' 5
+[Input]::Click($cx, $cy); [TT]::Hotkey($p.MainWindowHandle); Start-Sleep 2; $st = [TT]::Status($p.MainWindowHandle)
+[TT]::Hotkey($p.MainWindowHandle); [void](Wait-Stopped $p 3)
+Check 'Emergency stop: clicking a spot in a corner doesn''t trip it by itself' ($st -like 'Running*') "'$st' after 2 s"
+Set-Field $p 'Fixed spot X' $cx; Set-Field $p 'Fixed spot Y' $cy
 Stop-TT
 
+
+# ---------------------------------------------------------------- 2c. other display scales and the Windows 10 look
+# The 0.9.0 test build can pretend to run at another scale (AC_TEST_SCALE) or draw the Windows 10 way (AC_TEST_WIN10).
+foreach ($case in @(@{ n = 'scale-125'; s = '1.25' }, @{ n = 'scale-150'; s = '1.5' }, @{ n = 'windows10'; w = '1' })) {
+  $env:AC_TEST_SCALE = $case.s; $env:AC_TEST_WIN10 = $case.w
+  $p = Start-TT "$in\TwinTap-0.9.0.exe"; Start-Sleep 1
+  $f = Shot $p $case.n; $v = Compare-Shot $f $case.n
+  $sz = [System.Drawing.Image]::FromFile($f); $wh = "$($sz.Width)x$($sz.Height)"; $sz.Dispose()
+  Check "Looks right: $($case.n) matches the reference picture" $v[0] "$($v[1]); $wh"
+  Stop-TT
+}
+$env:AC_TEST_SCALE = $null; $env:AC_TEST_WIN10 = $null
 # ---------------------------------------------------------------- 3. hotkeys with the real keyboard
 $p = Start-TT   # a fresh copy, so the picture never shows a leftover click count
 [Input]::Front($p.MainWindowHandle)
@@ -147,8 +208,8 @@ Stop-TT
 $p = Start-TT
 [Input]::Front($p.MainWindowHandle)
 $seen = New-Object System.Collections.Generic.List[string]
-for ($i = 0; $i -lt 22; $i++) { [Input]::Key(0x09); $h = [Input]::Focused(); $n = [TT]::AccName($h); if ($n -and -not $seen.Contains($n)) { $seen.Add($n) } }
-$need = 'Hours', 'Minutes', 'Seconds', 'Milliseconds', 'Random ± ms', 'Mouse button', 'Click type', 'Repeat', 'Click at', 'Pick a fixed spot on screen', 'Fixed spot X', 'Fixed spot Y', 'Start  (F6)', 'Change start / stop hotkey'
+for ($i = 0; $i -lt 30; $i++) { [Input]::Key(0x09); $h = [Input]::Focused(); $n = [TT]::AccName($h); if ($n -and -not $seen.Contains($n)) { $seen.Add($n) } }
+$need = 'Set speed by', 'Hold each click, in milliseconds', 'Number of clicks', 'Start delay in seconds', 'Hours', 'Minutes', 'Seconds', 'Milliseconds', 'Random ± ms', 'Mouse button', 'Click type', 'Repeat', 'Click at', 'Pick a fixed spot on screen', 'Fixed spot X', 'Fixed spot Y', 'Start  (F6)', 'Change start / stop hotkey'
 $missing = @($need | Where-Object { -not $seen.Contains($_) })
 Check 'Keyboard: Tab reaches every control' ($missing.Count -eq 0) "missing: $($missing -join ', '); order: $($seen -join ' > ')"
 # Arrow keys change a choice; Space presses a button
@@ -185,7 +246,11 @@ for ($round = 0; $round -le 8; $round++) {
   $rows += [pscustomobject]@{ round = $round; gdi = [TT]::Gdi($p); user = [TT]::User($p); handles = $p.HandleCount; memMB = [math]::Round($p.PrivateMemorySize64 / 1MB, 1); threads = $p.Threads.Count }
 }
 $rows | Format-Table | Out-String | ForEach-Object { Say $_ }
-$a = $rows[3]; $z = $rows[-1]   # rounds 0-2 are warm-up (caches and first-use allocations)
+# Rounds 0-2 are warm-up (caches and first-use allocations). Memory goes up and down as .NET collects garbage when it likes,
+# so compare the average of the first three measured rounds with the last three: a real leak keeps climbing.
+function Avg3($r, $f) { [math]::Round((($r | ForEach-Object { $_.$f }) | Measure-Object -Average).Average, 1) }
+$a = [pscustomobject]@{ gdi = $rows[3].gdi; user = $rows[3].user; handles = $rows[3].handles; threads = $rows[3].threads; memMB = (Avg3 $rows[3..5] 'memMB') }
+$z = [pscustomobject]@{ gdi = $rows[-1].gdi; user = $rows[-1].user; handles = $rows[-1].handles; threads = $rows[-1].threads; memMB = (Avg3 $rows[-3..-1] 'memMB') }
 Check 'Leaks: 360 start/stops, 45 pick screens, 45 hotkey changes' (($z.gdi - $a.gdi) -le 5 -and ($z.user - $a.user) -le 5 -and ($z.handles - $a.handles) -le 25 -and ($z.memMB - $a.memMB) -le 3 -and ($z.threads - $a.threads) -le 2) "GDI $($a.gdi)->$($z.gdi), USER $($a.user)->$($z.user), handles $($a.handles)->$($z.handles), memory $($a.memMB)->$($z.memMB) MB, threads $($a.threads)->$($z.threads)"
 $f = Shot $p 'after-leak-test'
 Check 'Leaks: still responsive afterwards, no error messages' ([TT]::Responsive($p.MainWindowHandle) -and (Dialogs $p).Count -eq 0 -and [TT]::Status($p.MainWindowHandle) -like 'Stopped*') "$([TT]::Status($p.MainWindowHandle))"

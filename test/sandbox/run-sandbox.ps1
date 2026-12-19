@@ -57,7 +57,7 @@ Remove-Item -Recurse -Force $keep -ErrorAction SilentlyContinue
 Copy-Item $results $keep -Recurse
 if ($UpdateBaselines) {
   New-Item -ItemType Directory -Force $baseline | Out-Null
-  foreach ($n in 'default', 'hotkey-capture', 'keyboard-focus') { if (Test-Path "$keep\$n.png") { Copy-Item "$keep\$n.png" $baseline } }
+  foreach ($n in 'default', 'hotkey-capture', 'keyboard-focus', 'per-second', 'scale-125', 'scale-150', 'windows10') { if (Test-Path "$keep\$n.png") { Copy-Item "$keep\$n.png" $baseline } }
   Write-Host "Baselines updated in $baseline"
 }
 if (-not (Test-Path (Join-Path $keep 'results.json'))) { Write-Host 'No results (timed out). Log:'; Get-Content (Join-Path $keep 'log.txt') -ErrorAction SilentlyContinue; exit 1 }

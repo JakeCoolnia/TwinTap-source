@@ -49,7 +49,7 @@ public static class TT
         foreach (IntPtr h in Children(main))
         {
             string t = Text(h);
-            if (t.StartsWith("Running") || t.StartsWith("Stopped")) return t;
+            if (t.StartsWith("Running") || t.StartsWith("Stopped") || t.StartsWith("Starting") || t.StartsWith("Corner stop")) return t;
         }
         return "";
     }

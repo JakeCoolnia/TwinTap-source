@@ -17,6 +17,10 @@ public class Target : Form
 {
     public static Target Current;
     public int Left_, Right_, Middle_, Doubles;
+    // How long each left press was held, in ms (for the "Hold" setting)
+    public static List<long> Holds = new List<long>();
+    static readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+    long downAt = -1;
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
 
     public static void Open(int x, int y, int w, int h)
@@ -39,14 +43,16 @@ public class Target : Form
         t.Start();
         ready.WaitOne(10000);
     }
-    public static void Reset() { Target f = Current; f.Left_ = f.Right_ = f.Middle_ = f.Doubles = 0; }
+    public static void Reset() { Target f = Current; f.Left_ = f.Right_ = f.Middle_ = f.Doubles = 0; lock (Holds) Holds.Clear(); }
+    public static string HoldTimes() { lock (Holds) return string.Join(",", Holds); }
     public static string Counts() { Target f = Current; return f.Left_ + "," + f.Right_ + "," + f.Middle_ + "," + f.Doubles; }
 
     protected override void WndProc(ref Message m)
     {
         switch (m.Msg)
         {
-            case 0x0201: Left_++; break;                       // WM_LBUTTONDOWN
+            case 0x0201: Left_++; downAt = clock.ElapsedMilliseconds; break;   // WM_LBUTTONDOWN
+            case 0x0202: if (downAt >= 0) lock (Holds) Holds.Add(clock.ElapsedMilliseconds - downAt); downAt = -1; break; // WM_LBUTTONUP
             case 0x0204: Right_++; break;                      // WM_RBUTTONDOWN
             case 0x0207: Middle_++; break;                     // WM_MBUTTONDOWN
             case 0x0203: Left_++; Doubles++; break;            // WM_LBUTTONDBLCLK (second press of a double)
@@ -88,6 +94,14 @@ public static class Input
         i[0].type = 0; i[0].u.m.flags = 2; i[1].type = 0; i[1].u.m.flags = 4;
         SendInput(2, i, Marshal.SizeOf(typeof(INPUT)));
         Thread.Sleep(100);
+    }
+    // A real (untagged) relative mouse move, like the user shoving the mouse.
+    public static void Move(int dx, int dy)
+    {
+        INPUT[] i = new INPUT[1];
+        i[0].type = 0; i[0].u.m.dx = dx; i[0].u.m.dy = dy; i[0].u.m.flags = 1; // MOUSEEVENTF_MOVE
+        SendInput(1, i, Marshal.SizeOf(typeof(INPUT)));
+        Thread.Sleep(30);
     }
     public static void Front(IntPtr h)
     {
